@@ -216,6 +216,31 @@ func TestSubmitWithdrawalCallsBinanceExactlyOnce(t *testing.T) {
 	}
 }
 
+// Binance accepted the withdrawal but our bookkeeping failed. This is the most
+// dangerous branch in the service: if the error reads like a failure to
+// withdraw, a caller may retry and withdraw twice.
+func TestSubmitWithdrawalReportsThatWithdrawalHappenedWhenBookkeepingFails(t *testing.T) {
+	bookkeepingErr := errors.New("connection reset by peer")
+
+	client := &fakeCapitalClient{withdrawApplyResp: binance.WithdrawResponse{ID: "binance-123"}}
+	repo := newFakeRepo()
+	repo.markSubmittedErr = bookkeepingErr
+	svc := newTestService(t, client, repo)
+
+	_, err := svc.SubmitWithdrawal(context.Background(), validSubmit())
+	require.Error(t, err)
+
+	// The message must make clear the money moved.
+	assert.Contains(t, err.Error(), "binance-123", "the error must name the Binance withdrawal id")
+	assert.Contains(t, err.Error(), "generated-id", "the error must name the client order id for reconciliation")
+	assert.Contains(t, err.Error(), "was submitted",
+		"the error must state the withdrawal happened, not that it failed")
+	assert.True(t, errors.Is(err, bookkeepingErr), "the underlying repo error must be wrapped")
+
+	assert.Equal(t, 1, client.withdrawApplyCallCount(),
+		"Binance must not be called again after a bookkeeping failure")
+}
+
 func TestSubmitWithdrawalValidatesBeforeTouchingAnything(t *testing.T) {
 	client := &fakeCapitalClient{}
 	repo := newFakeRepo()
