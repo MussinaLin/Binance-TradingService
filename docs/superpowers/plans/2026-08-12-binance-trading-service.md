@@ -2606,8 +2606,8 @@ package store
 import (
 	"context"
 	"errors"
-	"fmt"
 	"os"
+	"strings"
 	"testing"
 	"time"
 
@@ -2641,6 +2641,16 @@ func testRepo(t *testing.T) (*WithdrawRepository, *pgxpool.Pool) {
 func uniqueClientOrderID(t *testing.T) string {
 	t.Helper()
 	return "test-" + uuid.NewString()
+}
+
+// uniqueCoin returns a coin symbol no other test run can collide with.
+//
+// A timestamp-derived value is NOT sufficient here: the table is never
+// truncated, so a narrow modulo of the clock collides with rows left behind by
+// earlier runs and the list assertions then count rows they never inserted.
+func uniqueCoin(t *testing.T) string {
+	t.Helper()
+	return "TST" + strings.ToUpper(strings.ReplaceAll(uuid.NewString(), "-", "")[:12])
 }
 
 func sampleParams(t *testing.T) CreateParams {
@@ -2870,7 +2880,7 @@ func TestListFiltersBySubmitState(t *testing.T) {
 	repo, _ := testRepo(t)
 	ctx := context.Background()
 
-	coin := fmt.Sprintf("TST%d", time.Now().UnixNano()%100000)
+	coin := uniqueCoin(t)
 
 	pending := sampleParams(t)
 	pending.Coin = coin
@@ -2894,7 +2904,7 @@ func TestListFiltersByCoinAndAppliesPaging(t *testing.T) {
 	repo, _ := testRepo(t)
 	ctx := context.Background()
 
-	coin := fmt.Sprintf("TST%d", time.Now().UnixNano()%100000)
+	coin := uniqueCoin(t)
 	for i := 0; i < 3; i++ {
 		params := sampleParams(t)
 		params.Coin = coin
@@ -2923,7 +2933,7 @@ func TestListFiltersByTimeWindow(t *testing.T) {
 	repo, _ := testRepo(t)
 	ctx := context.Background()
 
-	coin := fmt.Sprintf("TST%d", time.Now().UnixNano()%100000)
+	coin := uniqueCoin(t)
 	before := time.Now().UTC().Add(-time.Minute)
 
 	params := sampleParams(t)
