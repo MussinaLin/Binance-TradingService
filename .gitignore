@@ -1,0 +1,7 @@
+/bin/
+.env
+*.test
+coverage.out
+
+# Scratch workspace for plan-execution artifacts; never committed.
+/.superpowers/
