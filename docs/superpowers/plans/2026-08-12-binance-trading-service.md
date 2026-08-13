@@ -8678,8 +8678,11 @@ finding about the deployment, not a test defect.
   the container or fix NTP.
 - **Rate limits.** There is no proactive client-side limiter. The relevant weights
   (UID 900 for withdraw, UID 18000 for history) sit far above expected traffic.
-  429 is handled with `Retry-After`, and 418 is surfaced distinctly as an IP ban.
-  A token bucket is a documented future extension point.
+  Binance's 429 (rate limit) and 418 (IP ban) both classify as the same
+  `ErrKindRateLimit` and surface identically as `429 rate_limited`, with
+  `Retry-After` propagated when Binance sends it. The service does **not**
+  distinguish a ban from an ordinary rate limit. A token bucket, and surfacing
+  418 distinctly, are documented future extension points.
 - **Retries.** Read endpoints retry transient failures with exponential backoff.
   **The withdraw endpoint is never retried** — see below.
 
