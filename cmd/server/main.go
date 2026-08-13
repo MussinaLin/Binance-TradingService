@@ -101,7 +101,7 @@ func run() error {
 	}
 
 	repo := store.NewWithdrawRepository(pool)
-	svc := wallet.NewService(binanceClient, repo)
+	svc := wallet.NewService(binanceClient, repo, wallet.WithLogger(logger))
 
 	gin.SetMode(gin.ReleaseMode)
 	router := httpapi.NewRouter(svc, pool, logger)
