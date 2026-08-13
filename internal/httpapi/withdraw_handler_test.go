@@ -191,6 +191,21 @@ func TestSubmitWithdrawalRejectsMissingFields(t *testing.T) {
 	}
 }
 
+// An unknown field must never be silently dropped. addressTag instead of
+// address_tag is the case that matters most: on XRP, XLM, EOS, ATOM and
+// BNB-BEP2, a withdrawal submitted with no destination tag is routinely
+// unrecoverable fund loss.
+func TestSubmitWithdrawalRejectsUnknownFields(t *testing.T) {
+	svc := &fakeWalletService{}
+
+	rec := doJSON(t, svc, http.MethodPost, "/v1/withdrawals",
+		`{"coin":"XRP","network":"XRP","address":"rEb8TK3gBgk5auZkwc6sHnwrGVJH8DuaLh","amount":"1","addressTag":"123"}`)
+
+	require.Equal(t, http.StatusBadRequest, rec.Code, rec.Body.String())
+	assert.Contains(t, rec.Body.String(), "invalid_request")
+	assert.Empty(t, svc.submitCalls, "a request with an unknown field must never reach the service")
+}
+
 func TestSubmitWithdrawalRejectsNonNumericAmount(t *testing.T) {
 	for _, amount := range []string{`"abc"`, `"1.2.3"`, `""`} {
 		svc := &fakeWalletService{}

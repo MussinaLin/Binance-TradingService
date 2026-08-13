@@ -7,6 +7,7 @@ import (
 	"net/http"
 
 	"github.com/gin-gonic/gin"
+	"github.com/gin-gonic/gin/binding"
 
 	"github.com/infquant/binance-trading-service/internal/wallet"
 )
@@ -29,6 +30,13 @@ type WalletService interface {
 // network. Adding an API-key or mTLS layer means inserting one handler into the
 // chain below.
 func NewRouter(svc WalletService, pinger Pinger, logger *slog.Logger) *gin.Engine {
+	// A caller sending addressTag or memo instead of address_tag must not get a
+	// silent 201 with the field dropped: on XRP, XLM, EOS, ATOM and BNB-BEP2 a
+	// missing destination tag is routinely unrecoverable fund loss. gin's default
+	// JSON decoder silently ignores fields it does not recognise; this rejects
+	// them with a 400 instead.
+	binding.EnableDecoderDisallowUnknownFields = true
+
 	engine := gin.New()
 	engine.Use(
 		requestIDMiddleware(),
