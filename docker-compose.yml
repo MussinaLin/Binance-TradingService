@@ -34,7 +34,11 @@ services:
       db:
         condition: service_healthy
     environment:
-      HTTP_PORT: 8080
+      # Drives three things at once: the port the service listens on, the
+      # container side of the port mapping below, and the port the
+      # `/server -healthcheck` probe dials (it reads HTTP_PORT from this same
+      # environment). Changing it in .env is enough; nothing else needs editing.
+      HTTP_PORT: ${HTTP_PORT:-8080}
       # Composed from the same variables the db service uses, so the two cannot
       # drift apart. Note the password is interpolated into a URL: keep it
       # URL-safe (see .env.example for a generator that guarantees this).
@@ -53,7 +57,7 @@ services:
       # 127.0.0.1 keeps `docker compose up` from publishing it through the host
       # firewall to 0.0.0.0; a real deployment still needs its own network
       # isolation for this port.
-      - "127.0.0.1:8080:8080"
+      - "127.0.0.1:${HTTP_PORT:-8080}:${HTTP_PORT:-8080}"
     healthcheck:
       test: ["CMD", "/server", "-healthcheck"]
       interval: 10s

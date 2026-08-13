@@ -19,6 +19,9 @@ FROM gcr.io/distroless/static-debian12:nonroot
 COPY --from=build /out/server /server
 
 USER nonroot:nonroot
+# Documentation only — EXPOSE neither publishes nor restricts a port. The
+# actual port comes from HTTP_PORT at runtime; 8080 is just its default, so
+# there is nothing to change here when HTTP_PORT is overridden.
 EXPOSE 8080
 
 ENTRYPOINT ["/server"]
