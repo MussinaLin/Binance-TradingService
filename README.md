@@ -204,17 +204,48 @@ Every failure, including `404` and `405`, uses one envelope:
 | 429 | `rate_limited` | Binance rate limit; `Retry-After` is propagated |
 | 502 | `upstream_error` | Binance 5xx, or **our** API key / permission problem |
 | 504 | `upstream_timeout` | Timed out — **withdrawal outcome unknown** |
+| 500 | `submitted_but_unrecorded` | Binance accepted the withdrawal, but our own write failed — **the money moved** |
 | 500 | `internal_error` | A fault in this service; detail is logged, not returned |
 
 A Binance auth failure is intended to become `502`, not `401`: a misconfigured
 API key is an operator problem, not the caller's fault.
 
-**Known gap:** `internal/binance/errors.go`'s `Classify` currently recognises only
-`-1022`, `-2014`, and `-2015` as auth failures. Binance code `-2008` ("Invalid
-Api-Key ID") is also an auth failure but is not yet in that list, so it falls
-through to `422 upstream_rejected` instead of `502 upstream_error`. If you are
-debugging a bad or placeholder API key, do not rely on the HTTP status alone —
-check `binance_code` in the error body.
+#### Reconciliation fields on `POST /v1/withdrawals` failures
+
+A failed submission carries whatever handle exists for reconciling it, inside
+`error`:
+
+- `client_order_id` is present on every failure of the submission call itself
+  (`upstream_timeout`, `upstream_rejected`, `rate_limited`, `upstream_error`,
+  `submitted_but_unrecorded`). It is present even when the service generated the
+  id, which is the common case — otherwise it could never be recovered.
+- `binance_withdraw_id` is present only for `submitted_but_unrecorded`: Binance
+  answered with this id before our own bookkeeping write failed.
+
+```json
+{"error": {
+  "code": "submitted_but_unrecorded",
+  "message": "the withdrawal was submitted to binance as b6ae22b3aa844210a7041aee7589627c but recording it failed; reconcile using client_order_id 3f8a1c2d4e5f6a7b8c9d0e1f2a3b4c5d",
+  "client_order_id": "3f8a1c2d4e5f6a7b8c9d0e1f2a3b4c5d",
+  "binance_withdraw_id": "b6ae22b3aa844210a7041aee7589627c"
+}}
+```
+
+#### `409 duplicate_client_order_id` returns the original record
+
+The response body also carries a top-level `withdrawal` key holding the record
+from the original submission, so a caller retrying for idempotency can learn
+what happened the first time without a second request:
+
+```json
+{
+  "error": {"code": "duplicate_client_order_id", "message": "duplicate client order id: 3f8a1c2d4e5f6a7b8c9d0e1f2a3b4c5d"},
+  "withdrawal": {"client_order_id": "3f8a1c2d4e5f6a7b8c9d0e1f2a3b4c5d", "submit_state": "submitted", "...": "..."}
+}
+```
+
+`withdrawal` is omitted if the original record could not be fetched; the `409`
+is still returned rather than masked by that secondary failure.
 
 ## Recovering from a timed-out withdrawal
 
@@ -318,6 +349,12 @@ finding about the deployment, not a test defect.
   layer would be inserted.
 - Credentials are never logged. Internal error detail is logged but never
   returned, so a connection string cannot leak into a response.
+- A GET's signature travels in the query string (`internal/binance/signer.go`),
+  which means a raw transport error from Go's `net/http` can otherwise carry the
+  full signed URL. `respondError` never returns that raw text: a network failure
+  (`upstream_timeout`) always gets a fixed message, and any other upstream
+  message is defensively truncated. The response body never contains
+  `signature=` or the Binance host.
 - POST parameters travel in a form body, not a query string, so a withdrawal's
   destination address and amount never reach a proxy or web-server access log.
 - A withdrawal's full parameter set (coin, network, amount, address, and more) is

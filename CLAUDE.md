@@ -83,21 +83,6 @@ After editing the schema, run `sqlc generate` and rebuild.
 
 No `Co-Authored-By:` trailer. End the message directly.
 
-## Known gap: `-2008` misclassifies as a business rejection, not auth
-
-`internal/binance/errors.go`'s `Classify` treats only `-1022`, `-2014`, and
-`-2015` as `ErrKindAuth`. Binance's `-2008` ("Invalid Api-Key ID") is also an
-auth-layer failure but is not in that list, so it currently falls through to
-`ErrKindRejected` and surfaces to callers as `422 upstream_rejected` instead of
-the intended `502 upstream_error`. This was observed live: a request made with a
-placeholder API key returned 422, not 502.
-
-This is a real defect, not a design choice — do not treat the current behaviour
-as correct when reasoning about what "should" happen for an auth failure. It is
-tracked for a future fix; when addressing it, extend the `-2008` case (and audit
-other Binance auth-family codes) in `Classify`, and update the corresponding test
-table in `internal/binance/errors_test.go`.
-
 ## Adding a Binance endpoint
 
 1. Add `internal/binance/capital_<name>.go`: a request struct, a response struct,
@@ -154,7 +139,9 @@ make db-apply           # apply db/schema.sql
 |---|---|
 | A `pending` row is left behind after a failed call | That is the "outcome unknown" record. See rule 3. |
 | `WithdrawApply` has no retry while GETs do | See rule 1. |
-| A Binance auth failure is returned to the caller as `502` | A bad API key is an operator problem, not the caller's fault. (Note the `-2008` gap above: this is the *intended* behaviour, not yet the actual behaviour for every auth code.) |
+| A Binance auth failure is returned to the caller as `502` | A bad API key is an operator problem, not the caller's fault. `Classify` in `internal/binance/errors.go` treats `-1022`, `-2014`, `-2015`, `-2008`, `-1002`, `-1099`, and `-1021` as auth; each means Binance answered and declined before executing. |
+| A withdrawal submission error carries `client_order_id` (and sometimes `binance_withdraw_id`) in the response body | `internal/wallet.SubmitFailure` wraps the underlying Binance/repo error with those handles; `httpapi` unwraps it in `statusForError`/`respondError` without needing to know about `internal/binance`. See item 1/2 of the final review. |
+| A `409` on a duplicate `client_order_id` also returns a `withdrawal` key | `internal/wallet.DuplicateSubmission` fetches the original record; if that fetch fails, the `409` still comes back without the record rather than being masked. |
 | Reads are split across `/v1/withdrawals` and `/v1/withdrawal-requests` | A timed-out submission has no Binance id, so it is invisible to the exchange view. Both id forms are 32-char hex, so one path cannot serve both. |
 | Enrichment failures are swallowed | Enrichment is additive. During a Binance outage, our own records are exactly what a reconciliation caller needs. |
 | `limit` defaults to 100 while Binance allows 1000 | A caller that forgets to paginate should not pull a thousand records. |
