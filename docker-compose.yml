@@ -6,9 +6,10 @@ services:
       POSTGRES_PASSWORD: binance
       POSTGRES_DB: binance_trading
     ports:
-      # Published for local development and integration tests. Do not publish
-      # this in a deployed environment.
-      - "5432:5432"
+      # Bound to localhost only: published for local development and
+      # integration tests, but never exposed through the host firewall. Do not
+      # publish this in a deployed environment.
+      - "127.0.0.1:5432:5432"
     volumes:
       - db-data:/var/lib/postgresql/data
       # Runs on first start against an empty volume only. Later schema changes
@@ -38,8 +39,11 @@ services:
       SHUTDOWN_TIMEOUT: ${SHUTDOWN_TIMEOUT:-10s}
     ports:
       # WARNING: this port can initiate withdrawals and has no application-layer
-      # authentication. Never expose it outside the internal network.
-      - "8080:8080"
+      # authentication. Never expose it outside the internal network. Binding to
+      # 127.0.0.1 keeps `docker compose up` from publishing it through the host
+      # firewall to 0.0.0.0; a real deployment still needs its own network
+      # isolation for this port.
+      - "127.0.0.1:8080:8080"
     healthcheck:
       test: ["CMD", "/server", "-healthcheck"]
       interval: 10s
