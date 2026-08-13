@@ -14,6 +14,12 @@ import (
 	"time"
 )
 
+// maxResponseBodyBytes bounds how much of an HTTP response body is read. It
+// guards against an oversized body -- a WAF or proxy HTML error page, or
+// something worse -- landing whole in memory and then whole inside an
+// APIError.Msg. Binance's own JSON responses are always far smaller than this.
+const maxResponseBodyBytes = 5 * 1024 * 1024 // 5 MiB
+
 // Client is a Binance REST transport. It owns signing, timeouts, the retry
 // policy, and error classification. Endpoint methods live in sibling files and
 // do nothing but build parameters and decode a response.
@@ -174,7 +180,7 @@ func (c *Client) attempt(ctx context.Context, r request, out any) error {
 	}
 	defer resp.Body.Close()
 
-	body, err := io.ReadAll(resp.Body)
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBodyBytes))
 	if err != nil {
 		return &APIError{HTTPStatus: resp.StatusCode, Kind: ErrKindNetwork, Msg: err.Error()}
 	}
