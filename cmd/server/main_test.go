@@ -25,3 +25,9 @@ func TestParseLogLevel(t *testing.T) {
 		assert.Equal(t, tc.want, parseLogLevel(tc.raw), "input %q", tc.raw)
 	}
 }
+
+func TestHealthcheckFailsWhenNothingIsListening(t *testing.T) {
+	t.Setenv("HTTP_PORT", "1") // nothing listens on port 1
+
+	assert.Equal(t, 1, healthcheck())
+}

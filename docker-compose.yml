@@ -1,0 +1,51 @@
+services:
+  db:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_USER: binance
+      POSTGRES_PASSWORD: binance
+      POSTGRES_DB: binance_trading
+    ports:
+      # Published for local development and integration tests. Do not publish
+      # this in a deployed environment.
+      - "5432:5432"
+    volumes:
+      - db-data:/var/lib/postgresql/data
+      # Runs on first start against an empty volume only. Later schema changes
+      # need `make db-apply`.
+      - ./db/schema.sql:/docker-entrypoint-initdb.d/01-schema.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U binance -d binance_trading"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  app:
+    build: .
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      HTTP_PORT: 8080
+      DATABASE_URL: postgres://binance:binance@db:5432/binance_trading?sslmode=disable
+      BINANCE_API_KEY: ${BINANCE_API_KEY:?BINANCE_API_KEY must be set}
+      BINANCE_API_SECRET: ${BINANCE_API_SECRET:?BINANCE_API_SECRET must be set}
+      BINANCE_BASE_URL: ${BINANCE_BASE_URL:-https://api.binance.com}
+      BINANCE_RECV_WINDOW_MS: ${BINANCE_RECV_WINDOW_MS:-5000}
+      BINANCE_TIMEOUT: ${BINANCE_TIMEOUT:-15s}
+      BINANCE_TIME_SYNC: ${BINANCE_TIME_SYNC:-true}
+      LOG_LEVEL: ${LOG_LEVEL:-info}
+      SHUTDOWN_TIMEOUT: ${SHUTDOWN_TIMEOUT:-10s}
+    ports:
+      # WARNING: this port can initiate withdrawals and has no application-layer
+      # authentication. Never expose it outside the internal network.
+      - "8080:8080"
+    healthcheck:
+      test: ["CMD", "/server", "-healthcheck"]
+      interval: 10s
+      timeout: 3s
+      retries: 3
+      start_period: 5s
+
+volumes:
+  db-data:
