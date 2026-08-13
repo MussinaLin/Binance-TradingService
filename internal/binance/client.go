@@ -218,10 +218,16 @@ func newAPIError(resp *http.Response, body []byte) *APIError {
 }
 
 // isTransient reports whether retrying could plausibly succeed. A rejection is
-// not transient; a network fault, a 5xx, or a rate limit is.
+// not transient; a network fault, a 5xx, or a rate limit is -- except HTTP 418,
+// which is an active IP ban lasting minutes to days. Retrying into one draws
+// more requests from a banned IP, which can extend it, so 418 is excluded even
+// though it shares ErrKindRateLimit with 429.
 func isTransient(err error) bool {
 	var apiErr *APIError
 	if !errors.As(err, &apiErr) {
+		return false
+	}
+	if apiErr.HTTPStatus == http.StatusTeapot { // 418, Binance's IP-ban status
 		return false
 	}
 	switch apiErr.Kind {

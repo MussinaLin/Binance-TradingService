@@ -241,6 +241,72 @@ func TestDoGivesUpAfterMaxRetries(t *testing.T) {
 	assert.Equal(t, int32(3), atomic.LoadInt32(&calls), "maxRetries is a total attempt budget")
 }
 
+// HTTP 418 is an active IP ban lasting minutes to days. Retrying into one draws
+// more requests from the banned IP, which can extend it, so it must not be
+// treated as transient even though it shares ErrKindRateLimit with 429.
+func TestDoDoesNotRetryIPBan(t *testing.T) {
+	var calls int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&calls, 1)
+		w.WriteHeader(http.StatusTeapot)
+	}))
+	defer srv.Close()
+
+	c := newTestClient(t, srv, WithMaxRetries(3))
+
+	err := c.do(context.Background(), request{method: http.MethodGet, path: "/x"}, &struct{}{})
+	require.Error(t, err)
+
+	var apiErr *APIError
+	require.True(t, errors.As(err, &apiErr))
+	assert.Equal(t, ErrKindRateLimit, apiErr.Kind, "classification is unchanged; only retry behaviour differs")
+	assert.Equal(t, int32(1), atomic.LoadInt32(&calls), "418 is an active IP ban; retrying can extend it")
+}
+
+// An ordinary rate limit (429) is still retried, unlike a 418 ban.
+func TestDoStillRetriesOrdinaryRateLimit(t *testing.T) {
+	var calls int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if atomic.AddInt32(&calls, 1) < 2 {
+			w.WriteHeader(http.StatusTooManyRequests)
+			return
+		}
+		w.Write([]byte(`{"ok":true}`))
+	}))
+	defer srv.Close()
+
+	c := newTestClient(t, srv, WithMaxRetries(3))
+
+	var out struct {
+		OK bool `json:"ok"`
+	}
+	err := c.do(context.Background(), request{method: http.MethodGet, path: "/x"}, &out)
+	require.NoError(t, err)
+	assert.True(t, out.OK)
+	assert.Equal(t, int32(2), atomic.LoadInt32(&calls))
+}
+
+// A response body must never be read unbounded: a WAF or proxy error page (or
+// something worse) must not land whole in memory and then whole inside
+// APIError.Msg.
+func TestDoLimitsResponseBodySize(t *testing.T) {
+	huge := strings.Repeat("a", maxResponseBodyBytes+4096)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusBadGateway)
+		w.Write([]byte(huge))
+	}))
+	defer srv.Close()
+
+	c := newTestClient(t, srv, WithMaxRetries(1))
+
+	err := c.do(context.Background(), request{method: http.MethodGet, path: "/x"}, &struct{}{})
+	require.Error(t, err)
+
+	var apiErr *APIError
+	require.True(t, errors.As(err, &apiErr))
+	assert.LessOrEqual(t, len(apiErr.Msg), maxResponseBodyBytes)
+}
+
 func TestDoDoesNotRetryRejections(t *testing.T) {
 	var calls int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
