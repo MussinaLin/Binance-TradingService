@@ -62,7 +62,12 @@ func (e *APIError) Error() string {
 // Classify maps an HTTP status and Binance error code onto an ErrKind.
 func Classify(httpStatus, code int) ErrKind {
 	switch code {
-	case -1022, -2014, -2015:
+	// -2008 Invalid Api-Key ID; -1002 not authorized to execute this request;
+	// -1099 not found, unauthenticated, or unauthorized; -1021 timestamp outside
+	// recvWindow (a host-clock problem, exactly what SyncTime exists to prevent).
+	// Each is an operator problem, not the caller's fault, and each means
+	// Binance answered and declined without executing the request.
+	case -1022, -2014, -2015, -2008, -1002, -1099, -1021:
 		return ErrKindAuth
 	case -1003:
 		return ErrKindRateLimit
