@@ -1,94 +1,88 @@
 # Binance Trading Service
 
-An internal HTTP service that wraps Binance's wallet capital APIs, so other
-services can move crypto without holding Binance credentials or reimplementing
-request signing.
+一個內部 HTTP 服務，封裝 Binance 的 wallet capital API，讓其它服務不必各自持有
+Binance 憑證、也不必重複實作請求簽章，就能搬動加密貨幣。
 
-Today it covers three capabilities:
+目前涵蓋三項能力：
 
-1. **Query deposit status** — Binance `GET /sapi/v1/capital/deposit/hisrec`
-2. **Withdraw crypto** — Binance `POST /sapi/v1/capital/withdraw/apply`
-3. **Query withdraw status** — Binance `GET /sapi/v1/capital/withdraw/history`
+1. **查詢入帳狀態** — Binance `GET /sapi/v1/capital/deposit/hisrec`
+2. **加密貨幣出款** — Binance `POST /sapi/v1/capital/withdraw/apply`
+3. **查詢出款狀態** — Binance `GET /sapi/v1/capital/withdraw/history`
 
-> ⚠️ **This service can move real money and has no application-layer
-> authentication.** It is protected by network isolation alone. Never expose its
-> port outside the internal network. See [Security](#security).
+> ⚠️ **這個服務會動到真的錢，而且沒有應用層認證。** 它僅靠網路隔離保護。
+> 絕對不要把它的 port 暴露到內部網路之外。詳見 [安全性](#安全性)。
 
-## Quickstart
+## 快速開始
 
 ```bash
-cp .env.example .env      # then fill in BINANCE_API_KEY and BINANCE_API_SECRET
+cp .env.example .env      # 然後填入 BINANCE_API_KEY 與 BINANCE_API_SECRET
 docker compose up -d
 curl -fsS localhost:8080/healthz
 ```
 
-The Postgres container applies `db/schema.sql` on first start.
+Postgres container 會在首次啟動時套用 `db/schema.sql`。
 
-## Architecture
+## 架構
 
-Four layers, dependencies pointing one way only:
+四層，依賴方向單向往下：
 
 ```
 cmd/server → internal/httpapi → internal/wallet → internal/binance
               (gin handlers)     (domain service) → internal/store
 ```
 
-`internal/wallet` declares the interfaces it consumes (`internal/wallet/ports.go`),
-and `internal/binance` and `internal/store` implement them. Domain tests therefore
-need neither a Binance connection nor a database.
+`internal/wallet` 自己宣告它需要的介面（`internal/wallet/ports.go`），由
+`internal/binance` 與 `internal/store` 去實作。因此 domain 層的測試既不需要
+Binance 連線，也不需要資料庫。
 
-`internal/binance` is split into a transport layer (signing, retries, error
-classification) and one small file per endpoint. **Adding a Binance endpoint means
-adding a file, not editing transport logic.**
+`internal/binance` 切成 transport 層（簽章、重試、錯誤分類）以及每個 endpoint
+一個小檔案。**新增一個 Binance endpoint 是「加一個檔案」，不是「改 transport 邏輯」。**
 
-## Configuration
+## 設定
 
-All configuration is environment variables, validated at startup. A missing
-required value exits non-zero immediately rather than failing on the first
-request.
+所有設定都走環境變數，並在啟動時驗證。缺少必填值會立刻以非零狀態結束，
+而不是等到第一個請求進來才失敗。
 
-| Variable | Default | Notes |
+| 變數 | 預設值 | 說明 |
 |---|---|---|
-| `HTTP_PORT` | `8080` | Port number only |
-| `BINANCE_API_KEY` | — | **Required** |
-| `BINANCE_API_SECRET` | — | **Required** |
+| `HTTP_PORT` | `8080` | 只填 port number |
+| `BINANCE_API_KEY` | — | **必填** |
+| `BINANCE_API_SECRET` | — | **必填** |
 | `BINANCE_BASE_URL` | `https://api.binance.com` | |
-| `BINANCE_RECV_WINDOW_MS` | `5000` | Binance's maximum is 60000 |
-| `BINANCE_TIMEOUT` | `15s` | Per-request timeout |
-| `BINANCE_TIME_SYNC` | `true` | Probe Binance server time at startup |
-| `DATABASE_URL` | — | **Required** |
-| `LOG_LEVEL` | `info` | `debug`, `info`, `warn`, `error` |
-| `SHUTDOWN_TIMEOUT` | `10s` | Grace period for draining requests |
+| `BINANCE_RECV_WINDOW_MS` | `5000` | Binance 上限為 60000 |
+| `BINANCE_TIMEOUT` | `15s` | 單次請求逾時 |
+| `BINANCE_TIME_SYNC` | `true` | 啟動時探測 Binance 伺服器時間 |
+| `DATABASE_URL` | — | **必填** |
+| `LOG_LEVEL` | `info` | `debug`、`info`、`warn`、`error` |
+| `SHUTDOWN_TIMEOUT` | `10s` | 關閉時排空請求的寬限時間 |
 
-The API key, secret, and database URL are never logged: `config.Config.String()`
-redacts them unconditionally.
+API key、secret 與 database URL 永遠不會被記錄到日誌：`config.Config.String()`
+一律將它們遮蔽。
 
 ## API
 
-Times are **RFC3339 UTC** in both directions. Amounts are **decimal strings** in
-both directions — never JSON numbers, because a float cannot represent a crypto
-amount exactly.
+時間在輸入與輸出兩個方向都是 **RFC3339 UTC**。金額在兩個方向都是
+**decimal 字串** —— 絕不使用 JSON number，因為 float 無法精確表示加密貨幣金額。
 
-| Method | Path | Purpose |
+| Method | Path | 用途 |
 |---|---|---|
-| `POST` | `/v1/withdrawals` | Initiate a withdrawal |
-| `GET` | `/v1/withdrawals` | List withdrawals (exchange view) |
-| `GET` | `/v1/withdrawals/{binance_id}` | One withdrawal by Binance's id |
-| `GET` | `/v1/withdrawal-requests` | List our own submission records |
-| `GET` | `/v1/withdrawal-requests/{client_order_id}` | One record, with live status merged |
-| `GET` | `/v1/deposits` | List deposits |
-| `GET` | `/healthz` | Liveness (never touches the database) |
-| `GET` | `/readyz` | Readiness (pings the database) |
+| `POST` | `/v1/withdrawals` | 發起出款 |
+| `GET` | `/v1/withdrawals` | 出款清單（交易所視角） |
+| `GET` | `/v1/withdrawals/{binance_id}` | 依 Binance 的 id 查單筆出款 |
+| `GET` | `/v1/withdrawal-requests` | 我方送出紀錄的清單 |
+| `GET` | `/v1/withdrawal-requests/{client_order_id}` | 單筆我方紀錄，併上即時狀態 |
+| `GET` | `/v1/deposits` | 入帳清單 |
+| `GET` | `/healthz` | Liveness（完全不碰資料庫） |
+| `GET` | `/readyz` | Readiness（會 ping 資料庫） |
 
-### Why reads are split into two resources
+### 為什麼讀取分成兩組資源
 
-When a withdrawal submission times out, we never receive Binance's withdrawal id —
-only our own `client_order_id` exists. Such a record is invisible from the exchange
-view yet is precisely the record most in need of inspection. The two resources also
-cannot be merged into one path, because both id forms are 32-character hex strings
-and are indistinguishable.
+出款送出逾時的時候，我們拿不到 Binance 的出款 id —— 只有我方的
+`client_order_id` 存在。這種紀錄從交易所視角完全看不到，但它恰恰是最需要被檢查的
+那一筆。這兩組資源也無法合併成同一個路徑，因為兩種 id 都是 32 字元的十六進位字串，
+無法區分。
 
-### Submit a withdrawal
+### 發起出款
 
 ```bash
 curl -fsS -X POST localhost:8080/v1/withdrawals \
@@ -101,126 +95,123 @@ curl -fsS -X POST localhost:8080/v1/withdrawals \
   }'
 ```
 
-`network` is **required**, even though Binance treats it as optional. Letting
-Binance pick a default chain is a dangerous implicit behaviour for a money-moving
-operation.
+`network` 是**必填**，即使 Binance 把它視為選填。對一個會動到錢的操作來說，
+讓 Binance 自行挑選預設鏈是危險的隱性行為。
 
-`client_order_id` is optional. When omitted the service generates one. **Supply it
-if you want idempotency**: a retry without it creates a second, distinct
-withdrawal, so duplicate protection rests with the caller.
+`client_order_id` 是選填。沒給的話服務會自動產生一個。**如果你要 idempotency，
+就要自己帶。** 沒帶而重試會產生第二筆獨立的出款，所以重複防護的責任在呼叫方。
 
-Optional fields: `address_tag`, `client_order_id`, `name`, `wallet_type` (0 spot,
-1 funding), `transaction_fee_flag`.
+其它選填欄位：`address_tag`、`client_order_id`、`name`、`wallet_type`（0 為 spot、
+1 為 funding）、`transaction_fee_flag`。
 
-### Query withdrawals
+> 未知的 JSON 欄位會被**拒絕**並回傳 `400`。把 `address_tag` 打成 `addressTag`
+> 不會被靜默忽略 —— 在 XRP、XLM、EOS 這類鏈上，少了 destination tag 的出款通常
+> 拿不回來。
+
+### 查詢出款
 
 ```bash
-# Exchange view, filtered
+# 交易所視角，帶篩選條件
 curl -fsS 'localhost:8080/v1/withdrawals?coin=USDT&status=completed&limit=20'
 
-# By Binance's withdrawal id
+# 依 Binance 的出款 id 查詢
 curl -fsS localhost:8080/v1/withdrawals/b6ae22b3aa844210a7041aee7589627c
 
-# Our own submission records; the reconciliation query
+# 我方送出紀錄；這是對帳用的查詢
 curl -fsS 'localhost:8080/v1/withdrawal-requests?submit_state=pending'
 
-# One of our records, with live Binance status merged in
+# 單筆我方紀錄，併上 Binance 的即時狀態
 curl -fsS localhost:8080/v1/withdrawal-requests/3f8a1c2d4e5f6a7b8c9d0e1f2a3b4c5d
 ```
 
-### Query deposits
+### 查詢入帳
 
 ```bash
 curl -fsS 'localhost:8080/v1/deposits?coin=USDT&status=success&limit=20'
 ```
 
-### Query parameters
+### 查詢參數
 
-`GET /v1/withdrawals`: `coin`, `status`, `client_order_id`, `start_time`,
-`end_time`, `offset`, `limit`
+`GET /v1/withdrawals`：`coin`、`status`、`client_order_id`、`start_time`、
+`end_time`、`offset`、`limit`
 
-`GET /v1/withdrawal-requests`: `coin`, `submit_state`, `start_time`, `end_time`,
-`offset`, `limit`
+`GET /v1/withdrawal-requests`：`coin`、`submit_state`、`start_time`、`end_time`、
+`offset`、`limit`
 
-`GET /v1/deposits`: `coin`, `status`, `tx_id`, `start_time`, `end_time`, `offset`,
-`limit`, `include_source`
+`GET /v1/deposits`：`coin`、`status`、`tx_id`、`start_time`、`end_time`、`offset`、
+`limit`、`include_source`
 
-Validation happens here rather than being deferred to Binance:
+驗證在這一層就做掉，不會拖到 Binance 才報錯：
 
-- Interval wider than **90 days** → `400`
-- Interval wider than **7 days** when `client_order_id` is supplied → `400`
-  (Binance's own tighter limit)
-- `limit` above **1000** → `400`
-- Only one of `start_time` / `end_time` supplied → `400`, because a
-  half-specified window would silently combine with a Binance default
-- `offset` defaults to `0`; `limit` defaults to **100**, deliberately below
-  Binance's 1000 so a caller that forgets to paginate does not pull a thousand
-  records
+- 區間超過 **90 天** → `400`
+- 有帶 `client_order_id` 時區間超過 **7 天** → `400`（這是 Binance 自己更嚴的限制）
+- `limit` 超過 **1000** → `400`
+- `start_time` / `end_time` 只給其中一個 → `400`，因為半指定的區間會與 Binance
+  的預設值靜默組合，產生呼叫方沒預期的範圍
+- `offset` 預設 `0`；`limit` 預設 **100**，刻意低於 Binance 的 1000，
+  這樣忘記分頁的呼叫方不會一次拉一千筆
 
-### Status values
+### 狀態值
 
-`status` is the domain string, in both requests and responses — never Binance's
-integer. The raw integer is still returned as `status_code`.
+`status` 在請求與回應中都是 domain 字串 —— 絕不是 Binance 的整數。
+原始整數仍會以 `status_code` 回傳。
 
-**Withdrawal:** `email_sent` (0), `cancelled` (1), `awaiting_approval` (2),
-`rejected` (3), `processing` (4), `failure` (5), `completed` (6)
+**出款：** `email_sent` (0)、`cancelled` (1)、`awaiting_approval` (2)、
+`rejected` (3)、`processing` (4)、`failure` (5)、`completed` (6)
 
-**Deposit:** `pending` (0), `success` (1), `rejected` (2),
-`credited_cannot_withdraw` (6), `wrong_deposit` (7), `awaiting_user_confirm` (8)
+**入帳：** `pending` (0)、`success` (1)、`rejected` (2)、
+`credited_cannot_withdraw` (6)、`wrong_deposit` (7)、`awaiting_user_confirm` (8)
 
-Binance does not document every withdrawal status code. An unrecognised code comes
-back as `"unknown"` with the raw integer preserved in `status_code`; it never
-fails the request.
+Binance 並未把所有出款狀態碼都寫進文件。未知的代碼會以 `"unknown"` 回傳，
+原始整數保留在 `status_code` 裡；它永遠不會導致請求失敗。
 
-### `submit_state` vs `status`
+### `submit_state` 與 `status` 的差別
 
-`submit_state` is **ours**, and answers only: did our request reach Binance?
+`submit_state` 是**我方的**，它只回答一個問題：我們的請求有沒有送達 Binance？
 
-| `submit_state` | Meaning |
+| `submit_state` | 意義 |
 |---|---|
-| `pending` | Written before the call. **The outcome is unknown** — the call may or may not have been delivered. |
-| `submitted` | Binance accepted the request and returned an id. |
-| `failed` | Binance answered and declined. `info` carries its message. |
+| `pending` | 呼叫前就寫入。**結果未知** —— 這個呼叫可能送到了，也可能沒有。 |
+| `submitted` | Binance 接受了請求並回傳 id。 |
+| `failed` | Binance 回應並拒絕。`info` 帶著它的訊息。 |
 
-`status` is **Binance's** withdrawal status, always fetched live. It is `null`
-whenever there is no Binance id to look up — which is exactly the case for a
-`pending` record.
+`status` 是 **Binance 的**出款狀態，一律即時查詢。只要沒有 Binance id 可查，
+它就是 `null` —— 而 `pending` 的紀錄正是這種情況。
 
-### Errors
+### 錯誤
 
-Every failure, including `404` and `405`, uses one envelope:
+所有失敗（包含 `404` 與 `405`）都使用同一種格式：
 
 ```json
 {"error": {"code": "upstream_rejected", "message": "Insufficient balance.", "binance_code": -4026}}
 ```
 
-| HTTP | `code` | Condition |
+| HTTP | `code` | 情境 |
 |---|---|---|
-| 400 | `invalid_request` | Parameter validation failed |
-| 404 | `not_found` | No such record or route |
-| 405 | `method_not_allowed` | Wrong method for the path |
-| 409 | `duplicate_client_order_id` | This `client_order_id` was already submitted |
-| 422 | `upstream_rejected` | Binance declined on business grounds |
-| 429 | `rate_limited` | Binance rate limit; `Retry-After` is propagated |
-| 502 | `upstream_error` | Binance 5xx, or **our** API key / permission problem |
-| 504 | `upstream_timeout` | Timed out — **withdrawal outcome unknown** |
-| 500 | `submitted_but_unrecorded` | Binance accepted the withdrawal, but our own write failed — **the money moved** |
-| 500 | `internal_error` | A fault in this service; detail is logged, not returned |
+| 400 | `invalid_request` | 參數驗證失敗 |
+| 404 | `not_found` | 查無此紀錄或此路由 |
+| 405 | `method_not_allowed` | 該路徑不接受此 method |
+| 409 | `duplicate_client_order_id` | 這個 `client_order_id` 先前已送出過 |
+| 422 | `upstream_rejected` | Binance 基於業務原因拒絕 |
+| 429 | `rate_limited` | Binance 流量限制；`Retry-After` 會被轉傳 |
+| 502 | `upstream_error` | Binance 5xx，或**我方**的 API key／權限問題 |
+| 504 | `upstream_timeout` | 逾時 —— **出款結果未知** |
+| 500 | `submitted_but_unrecorded` | Binance 已接受出款，但我方寫入失敗 —— **錢已經動了** |
+| 500 | `internal_error` | 本服務自身的錯誤；細節只寫入日誌，不會回傳 |
 
-A Binance auth failure is intended to become `502`, not `401`: a misconfigured
-API key is an operator problem, not the caller's fault.
+Binance 的認證失敗會被轉成 `502` 而非 `401`：API key 設定錯誤是維運問題，
+不是呼叫方的錯。
 
-#### Reconciliation fields on `POST /v1/withdrawals` failures
+#### `POST /v1/withdrawals` 失敗時的對帳欄位
 
-A failed submission carries whatever handle exists for reconciling it, inside
-`error`:
+送出失敗時，`error` 裡會帶上所有能用來對帳的線索：
 
-- `client_order_id` is present on every failure of the submission call itself
-  (`upstream_timeout`, `upstream_rejected`, `rate_limited`, `upstream_error`,
-  `submitted_but_unrecorded`). It is present even when the service generated the
-  id, which is the common case — otherwise it could never be recovered.
-- `binance_withdraw_id` is present only for `submitted_but_unrecorded`: Binance
-  answered with this id before our own bookkeeping write failed.
+- `client_order_id` 在送出呼叫本身的每一種失敗上都會出現
+  （`upstream_timeout`、`upstream_rejected`、`rate_limited`、`upstream_error`、
+  `submitted_but_unrecorded`）。**即使 id 是服務自動產生的也會回傳** —— 而這正是
+  常見情況，否則那個 id 就再也找不回來了。
+- `binance_withdraw_id` 只在 `submitted_but_unrecorded` 時出現：Binance 已經用這個
+  id 回應，之後我方的記帳寫入才失敗。
 
 ```json
 {"error": {
@@ -231,11 +222,10 @@ A failed submission carries whatever handle exists for reconciling it, inside
 }}
 ```
 
-#### `409 duplicate_client_order_id` returns the original record
+#### `409 duplicate_client_order_id` 會回傳原始紀錄
 
-The response body also carries a top-level `withdrawal` key holding the record
-from the original submission, so a caller retrying for idempotency can learn
-what happened the first time without a second request:
+回應內容還會帶一個頂層的 `withdrawal` 欄位，裝著第一次送出時的紀錄，
+這樣為了 idempotency 而重試的呼叫方不必再發第二個請求就能知道當初的結果：
 
 ```json
 {
@@ -244,69 +234,64 @@ what happened the first time without a second request:
 }
 ```
 
-`withdrawal` is omitted if the original record could not be fetched; the `409`
-is still returned rather than masked by that secondary failure.
+如果原始紀錄取不到，`withdrawal` 會被省略；`409` 仍然照常回傳，
+不會被這個次要失敗掩蓋掉。
 
-## Recovering from a timed-out withdrawal
+## 出款逾時後的復原程序
 
-This is the scenario the database exists for.
+這正是這個資料庫存在的理由。
 
-A `504 upstream_timeout` from `POST /v1/withdrawals` means **we do not know**
-whether the withdrawal was submitted. The response carries the
-`client_order_id`. To find out what actually happened:
+`POST /v1/withdrawals` 回傳 `504 upstream_timeout` 代表**我們不知道**這筆出款
+到底有沒有送出去。回應裡會帶著 `client_order_id`。要查出實際發生了什麼：
 
 ```bash
 curl -fsS 'localhost:8080/v1/withdrawals?client_order_id=<the-id>&limit=10'
 ```
 
-That queries Binance by `withdrawOrderId` (valid for 7 days). A record means it
-went through; no record means it did not.
+這會用 Binance 的 `withdrawOrderId` 去查（7 天內有效）。查得到紀錄代表送出去了，
+查不到代表沒有。
 
-To find every submission in an unknown state:
+要找出所有處於未知狀態的送出紀錄：
 
 ```bash
 curl -fsS 'localhost:8080/v1/withdrawal-requests?submit_state=pending'
 ```
 
-**Do not simply retry a timed-out withdrawal.** A timeout cannot be distinguished
-from a delivered request, so retrying risks withdrawing twice. Determine the
-outcome first.
+**不要直接重試逾時的出款。** 逾時無法與「已送達」區分，重試等於冒著出款兩次的風險。
+先確認結果再說。
 
-## Database
+## 資料庫
 
-One table, `withdrawals`, holding our own submission records. Deposits get no
-table: a deposit is an externally originated event with no id of ours to correlate
-against, so deposit status is always queried live.
+只有一張表 `withdrawals`，存放我方的送出紀錄。入帳沒有建表：入帳是外部發生的事件，
+我們沒有自己的 id 可以對照，所以入帳狀態一律即時查詢。
 
-`db/schema.sql` is the **single source of truth**. There are no migrations. The
-file is idempotent, so it can be applied repeatedly:
+`db/schema.sql` 是 schema 的**唯一來源**。沒有 migration。這個檔案是 idempotent 的，
+可以重複套用：
 
 ```bash
 make db-apply DATABASE_URL='postgres://...'
 ```
 
-The docker-compose mount into `/docker-entrypoint-initdb.d/` runs on first start
-against an empty volume only.
+docker-compose 掛載到 `/docker-entrypoint-initdb.d/` 的部分，只會在 volume 為空的
+首次啟動時執行。
 
-**Trade-off worth knowing:** without migrations, destructive changes — altering a
-column type, dropping or renaming a column — are not handled and require manual
-intervention against an existing database.
+**要知道的取捨：** 沒有 migration 就代表破壞性變更 —— 改欄位型別、刪除或重新命名
+欄位 —— 都不會被處理，必須對既有資料庫人工介入。
 
-## Testing
+## 測試
 
 ```bash
-make test               # unit tests; no credentials, no database, always run these
-make test-integration   # needs TEST_DATABASE_URL
-make test-live          # ⚠️ calls the real Binance API; needs credentials
-make test-all           # all three
+make test               # 單元測試；不需憑證、不需資料庫，隨時都該跑
+make test-integration   # 需要 TEST_DATABASE_URL
+make test-live          # ⚠️ 會呼叫真實的 Binance API；需要憑證
+make test-all           # 以上三者
 make lint               # go vet
 ```
 
-`go test ./...` passes with no credentials and no database. Anything needing an
-external resource sits behind a build tag (`live`, `integration`) and skips when
-its environment variables are absent.
+`go test ./...` 在沒有憑證、沒有資料庫的情況下也會通過。任何需要外部資源的測試都
+放在 build tag（`live`、`integration`）之後，缺少對應環境變數時會自動 skip。
 
-### Integration tests
+### 整合測試
 
 ```bash
 docker compose up -d db
@@ -314,79 +299,67 @@ export TEST_DATABASE_URL='postgres://binance:binance@localhost:5432/binance_trad
 make test-integration
 ```
 
-These run against a real Postgres because the behaviour under test *is* the
-database's: unique constraints, the partial unique index, and `NUMERIC(38,18)`
-precision.
+這些測試跑在真實的 Postgres 上，因為被測試的行為*本身就是*資料庫的行為：
+unique 約束、partial unique index，以及 `NUMERIC(38,18)` 的精度。
 
-### Live tests
+### Live 測試
 
-⚠️ **Read this before running `make test-live`.**
+⚠️ **執行 `make test-live` 之前請先讀這段。**
 
-Binance's spot testnet does **not** serve `/sapi/*` endpoints. There is no sandbox
-for withdrawals — a valid withdrawal request moves real money.
+Binance 的 spot testnet **不提供** `/sapi/*` 這些 endpoint。出款沒有沙盒環境 ——
+一個有效的出款請求就是真的在動錢。
 
-The live tests are therefore built so that **none of them can move funds**:
+因此 live 測試被刻意設計成**沒有任何一個會動到資金**：
 
-- deposit history and withdraw history are called for real, which is safe
-- the withdraw endpoint is called with a **coin that cannot exist**, so Binance
-  rejects it during parameter validation. The test asserts *which* error came
-  back: a parameter-level rejection proves signing, routing, and the key's
-  permissions all work, while an auth error (-1022, -2014, -2015) means the
-  integration is genuinely broken.
+- 入帳歷史與出款歷史是真的去呼叫，這是安全的
+- 出款 endpoint 是用一個**不可能存在的 coin** 去呼叫，讓 Binance 在參數驗證階段就
+  拒絕。測試斷言的是*回來的是哪一種*錯誤：拿到參數層級的拒絕，就證明簽章、路由與
+  金鑰權限三者都正常；拿到認證錯誤（-1022、-2014、-2015）則代表整合真的壞了。
 
-**Never modify `internal/binance/live_test.go` to send a withdrawal that could
-succeed.**
+**絕對不要把 `internal/binance/live_test.go` 改成可能成功的出款請求。**
 
-If the live withdraw test fails on the auth-code assertions, the API key lacks the
-withdrawal permission or the calling IP is not on its allowlist. That is a real
-finding about the deployment, not a test defect.
+如果 live 出款測試在認證碼的斷言上失敗，代表 API key 沒有開啟提款權限，或呼叫端
+IP 不在白名單內。那是關於部署的真實發現，不是測試壞了。
 
-## Security
+## 安全性
 
-- **No application-layer authentication.** Anyone who can reach the port can
-  initiate a withdrawal. Deployment must guarantee network isolation. The
-  middleware chain in `internal/httpapi/router.go` is where an API-key or mTLS
-  layer would be inserted.
-- Credentials are never logged. Internal error detail is logged but never
-  returned, so a connection string cannot leak into a response.
-- A GET's signature travels in the query string (`internal/binance/signer.go`),
-  which means a raw transport error from Go's `net/http` can otherwise carry the
-  full signed URL. `respondError` never returns that raw text: a network failure
-  (`upstream_timeout`) always gets a fixed message, and any other upstream
-  message is defensively truncated. The response body never contains
-  `signature=` or the Binance host.
-- POST parameters travel in a form body, not a query string, so a withdrawal's
-  destination address and amount never reach a proxy or web-server access log.
-- A withdrawal's full parameter set (coin, network, amount, address, and more) is
-  recorded in the `withdrawals.request_payload` database column for audit, but is
-  deliberately **not** written to the application's structured logs — see the
-  comment on `loggingMiddleware` in `internal/httpapi/middleware.go`. The database
-  is the audit trail; the log stream is not a second copy of it.
+- **沒有應用層認證。** 任何能連到這個 port 的人都能發起出款。部署時必須確保網路
+  隔離。`internal/httpapi/router.go` 裡的 middleware chain 就是將來要插入 API key
+  或 mTLS 的位置。
+- 憑證永遠不會被記錄。內部錯誤的細節會寫入日誌但絕不回傳，所以連線字串不可能洩漏
+  到回應裡。
+- GET 的簽章是走 query string 的（`internal/binance/signer.go`），這代表 Go 的
+  `net/http` 拋出的原始傳輸錯誤本身可能帶著完整的簽章 URL。`respondError` 不會把
+  那段原始文字回傳出去：網路失敗（`upstream_timeout`）一律換成固定訊息，其它
+  upstream 訊息則會被防禦性地截斷。
+- POST 的參數走 form body 而非 query string，所以出款的目標地址與金額不會出現在
+  任何 proxy 或 web server 的 access log 裡。
+- 出款的完整參數（coin、network、amount、address 等）會記錄在
+  `withdrawals.request_payload` 這個資料庫欄位供審計，但刻意**不**寫入應用程式的
+  結構化日誌 —— 詳見 `internal/httpapi/middleware.go` 裡 `loggingMiddleware` 的註解。
+  審計軌跡是資料庫，日誌不該是它的第二份副本。
 
-## Operational notes
+## 維運須知
 
-- **Clock drift.** Binance rejects signed requests whose timestamp falls outside
-  `recvWindow` (error -1021). The client probes Binance's server time once at
-  startup and applies the offset. If sync fails, startup continues with a warning.
-  Persistent -1021 errors mean the host clock has drifted since startup — restart
-  the container or fix NTP.
-- **Rate limits.** There is no proactive client-side limiter. The relevant weights
-  (UID 900 for withdraw, UID 18000 for history) sit far above expected traffic.
-  Binance's 429 (rate limit) and 418 (IP ban) both classify as the same
-  `ErrKindRateLimit` in `internal/binance/errors.go` and surface identically as
-  `429 rate_limited` with `Retry-After` propagated when Binance sends it — the
-  service does **not** currently distinguish a ban from an ordinary rate limit.
-  If you see sustained `429 rate_limited`, check the upstream logs or a direct
-  Binance call to tell whether the real status was 418. A token bucket, and
-  surfacing 418 distinctly, are documented future extension points.
-- **Retries.** Read endpoints retry transient failures with exponential backoff.
-  **The withdraw endpoint is never retried** — see below.
+- **時鐘偏移。** Binance 會拒絕 timestamp 落在 `recvWindow` 之外的簽章請求
+  （錯誤碼 -1021）。Client 會在啟動時探測一次 Binance 的伺服器時間並套用偏移量。
+  若同步失敗，服務會記一筆警告並繼續啟動。持續出現 -1021 代表主機時鐘在啟動之後
+  漂移了 —— 重啟 container 或修正 NTP。
+- **流量限制。** 目前沒有主動的 client 端限流器。相關的權重（出款 UID 900、
+  歷史查詢 UID 18000）遠高於預期流量。Binance 的 429（流量限制）與 418（IP ban）
+  在 `internal/binance/errors.go` 裡被歸為同一個 `ErrKindRateLimit`，對外都呈現為
+  `429 rate_limited`，並在 Binance 有給的時候轉傳 `Retry-After` —— 本服務目前
+  **不會**區分 ban 與一般流量限制。如果你看到持續的 `429 rate_limited`，
+  請查上游日誌或直接打一次 Binance，確認真實狀態是不是 418。
+  Token bucket 以及把 418 獨立呈現，都是有記錄在案的未來擴充點。
+  遇到 418 時 client 不會重試，避免延長既有的封鎖。
+- **重試。** 讀取類 endpoint 遇到暫時性失敗會以指數退避重試。
+  **出款 endpoint 永遠不重試** —— 因為逾時無法與「已送達」區分，重試就是重複出款。
 
-## Known extension points
+## 已知的擴充點
 
-- Client-side rate limiter in `internal/binance/client.go`
-- Multi-account support: the `account_id` column and the credential seam already
-  exist, so neither the schema nor the domain interfaces need changing
-- Background status polling, if a caller ever needs push-style updates rather
-  than polling this service
-- API-key or mTLS authentication middleware
+- `internal/binance/client.go` 裡的 client 端限流器
+- 多帳戶支援：`account_id` 欄位與憑證的介面接縫都已預留，所以 schema 與 domain
+  介面都不需要改動
+- 背景狀態輪詢，如果將來有呼叫方需要 push 式更新而不是主動來查
+- API key 或 mTLS 認證 middleware
