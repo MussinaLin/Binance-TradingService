@@ -2,9 +2,13 @@ services:
   db:
     image: postgres:17-alpine
     environment:
-      POSTGRES_USER: binance
-      POSTGRES_PASSWORD: binance
-      POSTGRES_DB: binance_trading
+      # Read from .env, which is git-ignored. POSTGRES_PASSWORD deliberately has
+      # no default: a fallback password committed to this file would defeat the
+      # point of reading it from the environment at all. Compose refuses to
+      # start until it is set.
+      POSTGRES_USER: ${POSTGRES_USER:-binance}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set in .env}
+      POSTGRES_DB: ${POSTGRES_DB:-binance_trading}
     ports:
       # Bound to localhost only: published for local development and
       # integration tests, but never exposed through the host firewall. Do not
@@ -16,7 +20,10 @@ services:
       # need `make db-apply`.
       - ./db/schema.sql:/docker-entrypoint-initdb.d/01-schema.sql:ro
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U binance -d binance_trading"]
+      # $$ escapes compose's own substitution, so the container's shell expands
+      # these from the environment set above rather than compose baking in
+      # literal values here.
+      test: ["CMD-SHELL", "pg_isready -U \"$$POSTGRES_USER\" -d \"$$POSTGRES_DB\""]
       interval: 5s
       timeout: 5s
       retries: 10
@@ -28,7 +35,10 @@ services:
         condition: service_healthy
     environment:
       HTTP_PORT: 8080
-      DATABASE_URL: postgres://binance:binance@db:5432/binance_trading?sslmode=disable
+      # Composed from the same variables the db service uses, so the two cannot
+      # drift apart. Note the password is interpolated into a URL: keep it
+      # URL-safe (see .env.example for a generator that guarantees this).
+      DATABASE_URL: postgres://${POSTGRES_USER:-binance}:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set in .env}@db:5432/${POSTGRES_DB:-binance_trading}?sslmode=disable
       BINANCE_API_KEY: ${BINANCE_API_KEY:?BINANCE_API_KEY must be set}
       BINANCE_API_SECRET: ${BINANCE_API_SECRET:?BINANCE_API_SECRET must be set}
       BINANCE_BASE_URL: ${BINANCE_BASE_URL:-https://api.binance.com}

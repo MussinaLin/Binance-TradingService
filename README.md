@@ -15,12 +15,22 @@ Binance 憑證、也不必重複實作請求簽章，就能搬動加密貨幣。
 ## 快速開始
 
 ```bash
-cp .env.example .env      # 然後填入 BINANCE_API_KEY 與 BINANCE_API_SECRET
+cp .env.example .env
+# 填入 BINANCE_API_KEY、BINANCE_API_SECRET，以及 POSTGRES_PASSWORD：
+#   openssl rand -hex 32
 docker compose up -d
 curl -fsS localhost:8080/healthz
 ```
 
 Postgres container 會在首次啟動時套用 `db/schema.sql`。
+
+資料庫憑證一律從 `.env` 讀取（`.env` 已被 git 忽略），`docker-compose.yml` 裡沒有任何
+明碼密碼。`POSTGRES_PASSWORD` **刻意不給預設值** —— 在 committed 檔案裡放一個
+fallback 密碼，等於沒有把它移出版本控制。沒設就 compose 直接拒絕啟動。
+
+app 的 `DATABASE_URL` 由 compose 用同一組 `POSTGRES_*` 變數組出來，所以兩邊不可能
+不同步。因為密碼會被塞進 URL，請使用 URL-safe 的密碼（上面的 `openssl rand -hex`
+產生的十六進位字串必定安全；`@ : / ? # %` 和空白會把 URL 打斷）。
 
 ## 架構
 
@@ -295,7 +305,11 @@ make lint               # go vet
 
 ```bash
 docker compose up -d db
-export TEST_DATABASE_URL='postgres://binance:binance@localhost:5432/binance_trading?sslmode=disable'
+
+# 從 .env 取出同一組憑證，不要另外寫死一份
+set -a; . ./.env; set +a
+export TEST_DATABASE_URL="postgres://${POSTGRES_USER}:${POSTGRES_PASSWORD}@localhost:5432/${POSTGRES_DB}?sslmode=disable"
+
 make test-integration
 ```
 
