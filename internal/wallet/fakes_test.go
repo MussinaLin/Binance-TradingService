@@ -139,10 +139,13 @@ func (f *fakeRepo) Create(_ context.Context, p store.CreateParams) (store.Record
 	return rec, nil
 }
 
-func (f *fakeRepo) MarkSubmitted(_ context.Context, clientOrderID, binanceWithdrawID string) error {
+func (f *fakeRepo) MarkSubmitted(ctx context.Context, clientOrderID, binanceWithdrawID string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if f.markSubmittedErr != nil {
 		return f.markSubmittedErr
 	}
@@ -155,10 +158,13 @@ func (f *fakeRepo) MarkSubmitted(_ context.Context, clientOrderID, binanceWithdr
 	return nil
 }
 
-func (f *fakeRepo) MarkFailed(_ context.Context, clientOrderID string, code int, msg string) error {
+func (f *fakeRepo) MarkFailed(ctx context.Context, clientOrderID string, code int, msg string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if f.markFailedErr != nil {
 		return f.markFailedErr
 	}

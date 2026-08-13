@@ -1,9 +1,11 @@
 package wallet
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"log/slog"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -91,6 +93,30 @@ func TestSubmitWithdrawalUsesCallerSuppliedClientOrderID(t *testing.T) {
 	assert.Equal(t, string(SubmitStateSubmitted), repo.state("caller-order-1"))
 }
 
+// A timeout is the case where the client order id is the ONLY handle a caller
+// ever gets, since the service generated it. If this is not surfaced, the
+// recovery procedure the README documents is unreachable.
+func TestSubmitWithdrawalTimeoutSurfacesClientOrderIDViaSubmitFailure(t *testing.T) {
+	client := &fakeCapitalClient{
+		withdrawApplyErr: &binance.APIError{Kind: binance.ErrKindNetwork, Msg: "context deadline exceeded"},
+	}
+	repo := newFakeRepo()
+	svc := newTestService(t, client, repo)
+
+	_, err := svc.SubmitWithdrawal(context.Background(), validSubmit())
+	require.Error(t, err)
+
+	var failure *SubmitFailure
+	require.True(t, errors.As(err, &failure), "got %v", err)
+	assert.Equal(t, "generated-id", failure.ClientOrderID)
+	assert.Empty(t, failure.BinanceWithdrawID, "binance never answered, so there is no withdraw id")
+
+	// Status mapping for the wrapped binance.APIError must be unaffected.
+	var apiErr *binance.APIError
+	require.True(t, errors.As(err, &apiErr))
+	assert.Equal(t, binance.ErrKindNetwork, apiErr.Kind)
+}
+
 // A duplicate must be rejected before any money moves.
 func TestSubmitWithdrawalRejectsDuplicateWithoutCallingBinance(t *testing.T) {
 	client := &fakeCapitalClient{withdrawApplyResp: binance.WithdrawResponse{ID: "binance-123"}}
@@ -110,6 +136,55 @@ func TestSubmitWithdrawalRejectsDuplicateWithoutCallingBinance(t *testing.T) {
 
 	assert.Equal(t, 1, client.withdrawApplyCallCount(),
 		"a duplicate submission must never reach Binance")
+}
+
+// A caller supplying client_order_id for idempotency retries precisely so it can
+// learn the original outcome. The 409 must come back with that record attached.
+func TestSubmitWithdrawalDuplicateReturnsExistingRecord(t *testing.T) {
+	client := &fakeCapitalClient{withdrawApplyResp: binance.WithdrawResponse{ID: "binance-123"}}
+	repo := newFakeRepo()
+	svc := newTestService(t, client, repo)
+
+	in := validSubmit()
+	in.ClientOrderID = "repeat-me"
+
+	_, err := svc.SubmitWithdrawal(context.Background(), in)
+	require.NoError(t, err)
+
+	_, err = svc.SubmitWithdrawal(context.Background(), in)
+	require.Error(t, err)
+	assert.True(t, errors.Is(err, ErrDuplicateClientOrderID))
+
+	var dup *DuplicateSubmission
+	require.True(t, errors.As(err, &dup), "got %v", err)
+	require.NotNil(t, dup.Existing, "the original record must be attached to the 409")
+	require.NotNil(t, dup.Existing.ClientOrderID)
+	assert.Equal(t, "repeat-me", *dup.Existing.ClientOrderID)
+	require.NotNil(t, dup.Existing.BinanceWithdrawID)
+	assert.Equal(t, "binance-123", *dup.Existing.BinanceWithdrawID)
+}
+
+// If fetching the original record fails, the 409 must still come back rather
+// than being masked by that secondary failure.
+func TestSubmitWithdrawalDuplicateFallsBackWhenFetchFails(t *testing.T) {
+	client := &fakeCapitalClient{withdrawApplyResp: binance.WithdrawResponse{ID: "binance-123"}}
+	repo := newFakeRepo()
+	svc := newTestService(t, client, repo)
+
+	in := validSubmit()
+	in.ClientOrderID = "repeat-me"
+
+	_, err := svc.SubmitWithdrawal(context.Background(), in)
+	require.NoError(t, err)
+
+	repo.getErr = errors.New("connection reset by peer")
+	_, err = svc.SubmitWithdrawal(context.Background(), in)
+	require.Error(t, err)
+	assert.True(t, errors.Is(err, ErrDuplicateClientOrderID))
+
+	var dup *DuplicateSubmission
+	require.True(t, errors.As(err, &dup), "got %v", err)
+	assert.Nil(t, dup.Existing, "the fetch failed, so no record can be attached")
 }
 
 func TestSubmitWithdrawalMarksFailedOnBinanceRejection(t *testing.T) {
@@ -239,6 +314,69 @@ func TestSubmitWithdrawalReportsThatWithdrawalHappenedWhenBookkeepingFails(t *te
 
 	assert.Equal(t, 1, client.withdrawApplyCallCount(),
 		"Binance must not be called again after a bookkeeping failure")
+}
+
+// If the caller's client gave up right as Binance answered, ctx is already
+// cancelled by the time MarkSubmitted runs. That write must not inherit the
+// cancellation, or an accepted withdrawal is never recorded.
+func TestSubmitWithdrawalMarkSubmittedSurvivesCallerContextCancellation(t *testing.T) {
+	repo := newFakeRepo()
+	ctx, cancel := context.WithCancel(context.Background())
+
+	probe := &probeClient{
+		resp:            binance.WithdrawResponse{ID: "binance-123"},
+		onWithdrawApply: cancel, // simulate the caller's own timeout firing here
+	}
+	svc := NewService(probe, repo, WithIDGenerator(func() string { return "generated-id" }))
+
+	_, err := svc.SubmitWithdrawal(ctx, validSubmit())
+	require.NoError(t, err)
+
+	assert.Equal(t, string(SubmitStateSubmitted), repo.state("generated-id"))
+	stored := repo.get("generated-id")
+	require.NotNil(t, stored.BinanceWithdrawID)
+	assert.Equal(t, "binance-123", *stored.BinanceWithdrawID)
+}
+
+// The same guarantee on the failure bookkeeping path: recordSubmitFailure's
+// MarkFailed write must also survive a caller context cancelled by the time
+// Binance's rejection comes back.
+func TestSubmitWithdrawalMarkFailedSurvivesCallerContextCancellation(t *testing.T) {
+	repo := newFakeRepo()
+	ctx, cancel := context.WithCancel(context.Background())
+
+	probe := &probeClient{
+		err:             &binance.APIError{HTTPStatus: 400, Code: -4026, Msg: "Insufficient balance.", Kind: binance.ErrKindRejected},
+		onWithdrawApply: cancel,
+	}
+	svc := NewService(probe, repo, WithIDGenerator(func() string { return "generated-id" }))
+
+	_, err := svc.SubmitWithdrawal(ctx, validSubmit())
+	require.Error(t, err)
+
+	assert.Equal(t, string(SubmitStateFailed), repo.state("generated-id"),
+		"the failure write must not be lost just because the caller's context died")
+}
+
+// recordSubmitFailure's MarkFailed swallow must not be silent: it is logged so a
+// row stuck 'pending' behind a bookkeeping failure can still be diagnosed.
+func TestRecordSubmitFailureLogsSwallowedMarkFailedError(t *testing.T) {
+	var buf bytes.Buffer
+	logger := slog.New(slog.NewTextHandler(&buf, nil))
+
+	client := &fakeCapitalClient{
+		withdrawApplyErr: &binance.APIError{HTTPStatus: 400, Code: -4026, Msg: "Insufficient balance.", Kind: binance.ErrKindRejected},
+	}
+	repo := newFakeRepo()
+	repo.markFailedErr = errors.New("connection reset by peer")
+	svc := newTestService(t, client, repo, WithLogger(logger))
+
+	_, err := svc.SubmitWithdrawal(context.Background(), validSubmit())
+	require.Error(t, err)
+
+	logged := buf.String()
+	assert.Contains(t, logged, "generated-id")
+	assert.Contains(t, logged, "connection reset by peer")
 }
 
 func TestSubmitWithdrawalValidatesBeforeTouchingAnything(t *testing.T) {

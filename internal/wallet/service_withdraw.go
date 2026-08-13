@@ -5,11 +5,18 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"strings"
+	"time"
 
 	"github.com/infquant/binance-trading-service/internal/binance"
 	"github.com/infquant/binance-trading-service/internal/store"
 )
+
+// bookkeepingWriteTimeout bounds the post-answer writes (MarkSubmitted,
+// MarkFailed). They run on a context detached from the caller's, so this is the
+// only thing that can still bound them.
+const bookkeepingWriteTimeout = 5 * time.Second
 
 // SubmitWithdrawal submits a withdrawal to Binance using a write-then-call flow.
 //
@@ -59,7 +66,7 @@ func (s *Service) SubmitWithdrawal(ctx context.Context, in SubmitWithdrawal) (Wi
 	})
 	if err != nil {
 		if errors.Is(err, store.ErrDuplicateClientOrderID) {
-			return Withdrawal{}, fmt.Errorf("%w: %s", ErrDuplicateClientOrderID, clientOrderID)
+			return Withdrawal{}, s.duplicateSubmissionError(ctx, clientOrderID)
 		}
 		return Withdrawal{}, fmt.Errorf("record withdrawal submission: %w", err)
 	}
@@ -78,16 +85,25 @@ func (s *Service) SubmitWithdrawal(ctx context.Context, in SubmitWithdrawal) (Wi
 	})
 	if submitErr != nil {
 		s.recordSubmitFailure(ctx, clientOrderID, submitErr)
-		return Withdrawal{}, submitErr
+		return Withdrawal{}, &SubmitFailure{ClientOrderID: clientOrderID, Err: submitErr}
 	}
 
-	if err := s.repo.MarkSubmitted(ctx, clientOrderID, resp.ID); err != nil {
+	// From here on Binance has already answered, so this write must not be at the
+	// mercy of a caller who has already given up: a client-side timeout must not
+	// turn an accepted withdrawal into an unrecorded one.
+	writeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), bookkeepingWriteTimeout)
+	defer cancel()
+	if err := s.repo.MarkSubmitted(writeCtx, clientOrderID, resp.ID); err != nil {
 		// The withdrawal IS submitted; only our bookkeeping failed. Report the
 		// error so the caller knows the record may be stale, but never imply the
 		// withdrawal did not happen.
-		return Withdrawal{}, fmt.Errorf(
-			"withdrawal was submitted to binance as %s but recording it failed, "+
-				"client order id %s needs reconciliation: %w", resp.ID, clientOrderID, err)
+		return Withdrawal{}, &SubmitFailure{
+			ClientOrderID:     clientOrderID,
+			BinanceWithdrawID: resp.ID,
+			Err: fmt.Errorf(
+				"withdrawal was submitted to binance as %s but recording it failed, "+
+					"client order id %s needs reconciliation: %w", resp.ID, clientOrderID, err),
+		}
 	}
 
 	rec.BinanceWithdrawID = &resp.ID
@@ -111,11 +127,40 @@ func (s *Service) recordSubmitFailure(ctx context.Context, clientOrderID string,
 	switch apiErr.Kind {
 	case binance.ErrKindRejected, binance.ErrKindAuth, binance.ErrKindRateLimit:
 		// Best effort: the caller already has the real error, and losing this
-		// bookkeeping update is less bad than masking the Binance failure.
-		_ = s.repo.MarkFailed(ctx, clientOrderID, apiErr.Code, apiErr.Msg)
+		// bookkeeping update is less bad than masking the Binance failure. It must
+		// not be silent, though, so a stuck-pending row can still be diagnosed.
+		// This write runs after Binance has already answered, so it must not
+		// inherit a caller context that may already be cancelled.
+		writeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), bookkeepingWriteTimeout)
+		defer cancel()
+		if err := s.repo.MarkFailed(writeCtx, clientOrderID, apiErr.Code, apiErr.Msg); err != nil {
+			s.logger.Warn("failed to record withdrawal failure; row may be left pending",
+				slog.String("client_order_id", clientOrderID),
+				slog.Int("binance_code", apiErr.Code),
+				slog.String("error", err.Error()))
+		}
 	case binance.ErrKindNetwork, binance.ErrKindServer:
 		// Deliberately leave the row pending. Do not "tidy up" this branch.
 	}
+}
+
+// duplicateSubmissionError builds the error returned for a repeat
+// client_order_id, fetching the original record so the caller can learn what
+// happened the first time. If the fetch fails, the 409 is still returned rather
+// than masked -- only the enrichment is lost.
+func (s *Service) duplicateSubmissionError(ctx context.Context, clientOrderID string) error {
+	dup := &DuplicateSubmission{ClientOrderID: clientOrderID}
+
+	rec, err := s.repo.GetByClientOrderID(ctx, clientOrderID)
+	if err != nil {
+		return dup
+	}
+	withdrawal, err := withdrawalFromRecord(rec)
+	if err != nil {
+		return dup
+	}
+	dup.Existing = &withdrawal
+	return dup
 }
 
 // auditPayload records exactly what was sent, for audit, and gives future Binance

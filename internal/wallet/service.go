@@ -1,6 +1,7 @@
 package wallet
 
 import (
+	"log/slog"
 	"strings"
 
 	"github.com/google/uuid"
@@ -17,6 +18,7 @@ type Service struct {
 	repo      WithdrawRepository
 	accountID string
 	newID     func() string
+	logger    *slog.Logger
 }
 
 // ServiceOption customises a Service.
@@ -33,6 +35,12 @@ func WithIDGenerator(f func() string) ServiceOption {
 	return func(s *Service) { s.newID = f }
 }
 
+// WithLogger sets the logger used for best-effort bookkeeping failures that must
+// not be silent but also must not mask the real error returned to the caller.
+func WithLogger(logger *slog.Logger) ServiceOption {
+	return func(s *Service) { s.logger = logger }
+}
+
 // NewService builds a Service.
 func NewService(client CapitalClient, repo WithdrawRepository, opts ...ServiceOption) *Service {
 	s := &Service{
@@ -40,6 +48,7 @@ func NewService(client CapitalClient, repo WithdrawRepository, opts ...ServiceOp
 		repo:      repo,
 		accountID: defaultAccountID,
 		newID:     newClientOrderID,
+		logger:    slog.Default(),
 	}
 	for _, opt := range opts {
 		opt(s)
