@@ -63,6 +63,10 @@ func (s *Service) ListDeposits(ctx context.Context, q DepositQuery) ([]Deposit, 
 // ListWithdrawals queries withdraw history live from Binance, then fills in the
 // fields only our own records know: client order id, submit state, created at.
 func (s *Service) ListWithdrawals(ctx context.Context, q WithdrawalQuery) ([]Withdrawal, error) {
+	// Untrimmed, a whitespace-only value would silently narrow the window to 7
+	// days below and be sent to Binance literally.
+	q.ClientOrderID = strings.TrimSpace(q.ClientOrderID)
+
 	// Binance narrows the window to 7 days once withdrawOrderId is supplied.
 	maxDays := MaxWindowDays
 	if q.ClientOrderID != "" {

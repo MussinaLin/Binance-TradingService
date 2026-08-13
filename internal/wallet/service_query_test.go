@@ -313,6 +313,37 @@ func TestListWithdrawalsEnforcesSevenDayWindowWithClientOrderID(t *testing.T) {
 	require.NoError(t, err)
 }
 
+// A non-empty client_order_id with surrounding whitespace must be trimmed
+// before being sent to Binance, exactly like the other filters.
+func TestListWithdrawalsTrimsNonEmptyClientOrderID(t *testing.T) {
+	client := &fakeCapitalClient{withdrawHistoryResp: []binance.WithdrawRecord{}}
+	svc := NewService(client, newFakeRepo())
+
+	_, err := svc.ListWithdrawals(context.Background(), WithdrawalQuery{ClientOrderID: "  our-order-1  "})
+	require.NoError(t, err)
+	assert.Equal(t, "our-order-1", client.withdrawHistoryQueries()[0].WithdrawOrderID)
+}
+
+// A whitespace-only client_order_id is equivalent to none supplied at all: it
+// must not silently narrow the window to Binance's 7-day limit, nor be sent to
+// Binance literally.
+func TestListWithdrawalsTreatsWhitespaceOnlyClientOrderIDAsAbsent(t *testing.T) {
+	client := &fakeCapitalClient{withdrawHistoryResp: []binance.WithdrawRecord{}}
+	svc := NewService(client, newFakeRepo())
+
+	end := time.Now().UTC()
+	eightDaysAgo := end.Add(-8 * 24 * time.Hour)
+
+	_, err := svc.ListWithdrawals(context.Background(), WithdrawalQuery{
+		ClientOrderID: "   ",
+		StartTime:     &eightDaysAgo,
+		EndTime:       &end,
+	})
+	require.NoError(t, err, "whitespace-only must not narrow the window to 7 days")
+	assert.Empty(t, client.withdrawHistoryQueries()[0].WithdrawOrderID,
+		"whitespace-only must not be sent to Binance literally")
+}
+
 func TestListWithdrawalsPassesClientOrderIDAsWithdrawOrderID(t *testing.T) {
 	client := &fakeCapitalClient{withdrawHistoryResp: []binance.WithdrawRecord{}}
 	svc := NewService(client, newFakeRepo())
