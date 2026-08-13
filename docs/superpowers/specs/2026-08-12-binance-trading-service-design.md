@@ -381,8 +381,13 @@ codes.
 
 No proactive token bucket. The relevant weights (UID 900 for withdraw, UID 18000 for history) are
 far above expected traffic. The client handles the limits correctly when they are hit: 429 reads
-`Retry-After`, and 418 is surfaced distinctly as an IP ban. A client-side limiter is a documented
-future extension point.
+`Retry-After`, and both 429 and 418 classify as `ErrKindRateLimit`, surfacing as `429 rate_limited`.
+
+Note that this means an IP ban (418) is **not** distinguished from an ordinary rate limit, even
+though the two are operationally very different — a ban lasts minutes to days. An earlier draft of
+this section claimed 418 was surfaced distinctly; that was never true of the implementation, and
+the table in §6.4 has always said otherwise. Distinguishing them, and a client-side limiter, are
+both documented future extension points.
 
 ## 7. Database
 
