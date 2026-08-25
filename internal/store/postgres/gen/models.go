@@ -8,6 +8,31 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 )
 
+type Order struct {
+	ID                 int64
+	AccountID          string
+	ClientOrderID      string
+	BinanceOrderID     *int64
+	Symbol             string
+	Side               string
+	OrderType          string
+	Quantity           pgtype.Numeric
+	QuoteOrderQty      pgtype.Numeric
+	Price              pgtype.Numeric
+	TimeInForce        *string
+	SubmitState        string
+	OrderStatus        *string
+	ExecutedQty        pgtype.Numeric
+	CumulativeQuoteQty pgtype.Numeric
+	TransactTime       pgtype.Timestamptz
+	BinanceErrorCode   *int32
+	BinanceErrorMsg    *string
+	RequestPayload     []byte
+	ResponsePayload    []byte
+	CreatedAt          pgtype.Timestamptz
+	UpdatedAt          pgtype.Timestamptz
+}
+
 type Withdrawal struct {
 	ID                int64
 	AccountID         string
