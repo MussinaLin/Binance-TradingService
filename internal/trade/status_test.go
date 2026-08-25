@@ -61,4 +61,17 @@ func TestAveragePrice(t *testing.T) {
 	// price of zero.
 	assert.Nil(t, trade.Order{ExecutedQty: decPtrT("0"), CumulativeQuoteQty: decPtrT("0")}.AveragePrice())
 	assert.Nil(t, trade.Order{}.AveragePrice())
+
+	// Each of the next two isolates one nil guard as the deciding clause: with
+	// only one field set, AveragePrice must still return nil rather than call
+	// DivRound with a nil operand. Dropping either guard fails one of these
+	// tests instead of shipping a nil-pointer panic.
+
+	// ExecutedQty present and non-zero, CumulativeQuoteQty absent. This is the
+	// case that pins the second nil guard: without it, DivRound would be called
+	// on a nil pointer and panic.
+	assert.Nil(t, trade.Order{ExecutedQty: decPtrT("0.001")}.AveragePrice())
+
+	// The mirror: CumulativeQuoteQty present, ExecutedQty absent.
+	assert.Nil(t, trade.Order{CumulativeQuoteQty: decPtrT("10")}.AveragePrice())
 }
