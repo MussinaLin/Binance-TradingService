@@ -159,7 +159,7 @@ func envSymbolList(name string) ([]string, error) {
 
 	seen := map[string]bool{}
 	out := make([]string, 0, 4)
-	for _, part := range strings.Split(raw, ",") {
+	for part := range strings.SplitSeq(raw, ",") {
 		symbol := strings.ToUpper(strings.TrimSpace(part))
 		if symbol == "" {
 			return nil, fmt.Errorf("%s contains an empty entry; check for a stray comma", name)
