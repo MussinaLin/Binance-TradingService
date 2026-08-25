@@ -152,12 +152,9 @@ func (r *OrderRepository) MarkSubmitted(ctx context.Context, p MarkOrderSubmitte
 		return err
 	}
 
-	binanceOrderID := p.BinanceOrderID
-	orderStatus := p.OrderStatus
-
 	affected, err := r.q.MarkOrderSubmitted(ctx, gen.MarkOrderSubmittedParams{
-		BinanceOrderID:     &binanceOrderID,
-		OrderStatus:        &orderStatus,
+		BinanceOrderID:     &p.BinanceOrderID,
+		OrderStatus:        &p.OrderStatus,
 		ExecutedQty:        executedQty,
 		CumulativeQuoteQty: cumulativeQuoteQty,
 		TransactTime:       pgtype.Timestamptz{Time: p.TransactTime, Valid: true},
