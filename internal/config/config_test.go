@@ -12,6 +12,7 @@ func setRequired(t *testing.T) {
 	t.Setenv("BINANCE_API_KEY", "test-key")
 	t.Setenv("BINANCE_API_SECRET", "test-secret")
 	t.Setenv("DATABASE_URL", "postgres://localhost:5432/db")
+	t.Setenv("TRADE_SYMBOL_ALLOWLIST", "BTCUSDT,ETHUSDT")
 }
 
 func TestLoadAppliesDefaults(t *testing.T) {
@@ -127,4 +128,46 @@ func TestStringRedactsCredentials(t *testing.T) {
 	assert.NotContains(t, rendered, "super-secret-secret")
 	assert.Contains(t, rendered, "[REDACTED]")
 	assert.Contains(t, rendered, "8080")
+}
+
+func TestLoadRequiresTradeSymbolAllowlist(t *testing.T) {
+	setRequired(t)
+	t.Setenv("TRADE_SYMBOL_ALLOWLIST", "")
+
+	_, err := Load()
+
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "TRADE_SYMBOL_ALLOWLIST")
+}
+
+func TestLoadNormalisesTradeSymbolAllowlist(t *testing.T) {
+	setRequired(t)
+	t.Setenv("TRADE_SYMBOL_ALLOWLIST", " btcusdt , ETHUSDT ,btcusdt ")
+
+	cfg, err := Load()
+
+	require.NoError(t, err)
+	assert.Equal(t, []string{"BTCUSDT", "ETHUSDT"}, cfg.TradeSymbolAllowlist)
+}
+
+func TestLoadRejectsEmptyEntryInTradeSymbolAllowlist(t *testing.T) {
+	setRequired(t)
+	t.Setenv("TRADE_SYMBOL_ALLOWLIST", "BTCUSDT,,ETHUSDT")
+
+	_, err := Load()
+
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "TRADE_SYMBOL_ALLOWLIST")
+}
+
+func TestStringShowsTradeSymbolAllowlist(t *testing.T) {
+	setRequired(t)
+	t.Setenv("TRADE_SYMBOL_ALLOWLIST", "BTCUSDT")
+
+	cfg, err := Load()
+	require.NoError(t, err)
+
+	// Not a secret: an operator reading the startup log must be able to see
+	// what this instance is permitted to trade.
+	assert.Contains(t, cfg.String(), "BTCUSDT")
 }

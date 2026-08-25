@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"strconv"
+	"strings"
 	"time"
 )
 
@@ -20,6 +21,11 @@ type Config struct {
 	DatabaseURL         string
 	LogLevel            string
 	ShutdownTimeout     time.Duration
+
+	// TradeSymbolAllowlist is the set of trading pairs this instance may place
+	// orders on. Mandatory: a missing allowlist must not silently mean "any
+	// pair". Upper-cased and deduplicated by Load.
+	TradeSymbolAllowlist []string
 }
 
 // Load reads configuration from the environment, applies defaults, and validates
@@ -76,6 +82,10 @@ func Load() (Config, error) {
 		return Config{}, err
 	}
 
+	if cfg.TradeSymbolAllowlist, err = envSymbolList("TRADE_SYMBOL_ALLOWLIST"); err != nil {
+		return Config{}, err
+	}
+
 	return cfg, nil
 }
 
@@ -88,9 +98,9 @@ func (c Config) String() string {
 	return fmt.Sprintf(
 		"Config{HTTPPort:%s BinanceAPIKey:[REDACTED] BinanceAPISecret:[REDACTED] "+
 			"BinanceBaseURL:%s BinanceRecvWindowMS:%d BinanceTimeout:%s BinanceTimeSync:%t "+
-			"DatabaseURL:[REDACTED] LogLevel:%s ShutdownTimeout:%s}",
+			"DatabaseURL:[REDACTED] LogLevel:%s ShutdownTimeout:%s TradeSymbolAllowlist:%v}",
 		c.HTTPPort, c.BinanceBaseURL, c.BinanceRecvWindowMS, c.BinanceTimeout,
-		c.BinanceTimeSync, c.LogLevel, c.ShutdownTimeout,
+		c.BinanceTimeSync, c.LogLevel, c.ShutdownTimeout, c.TradeSymbolAllowlist,
 	)
 }
 
@@ -135,4 +145,30 @@ func envBool(name string, fallback bool) (bool, error) {
 		return false, fmt.Errorf("%s must be true or false: %w", name, err)
 	}
 	return v, nil
+}
+
+// envSymbolList reads a comma-separated trading-pair allowlist. It upper-cases
+// and deduplicates while preserving order, and treats an empty list or an empty
+// entry as a configuration error: this is the guard that stops an order reaching
+// an unintended pair, so a silent default of "everything" is not acceptable.
+func envSymbolList(name string) ([]string, error) {
+	raw := strings.TrimSpace(os.Getenv(name))
+	if raw == "" {
+		return nil, fmt.Errorf("%s is required and must list at least one trading pair, for example BTCUSDT,ETHUSDT", name)
+	}
+
+	seen := map[string]bool{}
+	out := make([]string, 0, 4)
+	for _, part := range strings.Split(raw, ",") {
+		symbol := strings.ToUpper(strings.TrimSpace(part))
+		if symbol == "" {
+			return nil, fmt.Errorf("%s contains an empty entry; check for a stray comma", name)
+		}
+		if seen[symbol] {
+			continue
+		}
+		seen[symbol] = true
+		out = append(out, symbol)
+	}
+	return out, nil
 }
