@@ -1,36 +1,27 @@
 package wallet
 
 import (
-	"errors"
 	"fmt"
+
+	"github.com/infquant/binance-trading-service/internal/domainerr"
 )
 
+// These are aliases of the shared sentinels in internal/domainerr, not new
+// values: errors.Is behaviour is identical, and every existing call site and
+// test is unaffected. internal/trade reports the same classes without importing
+// this package.
 var (
-	// ErrInvalidRequest marks a caller mistake. Every ValidationError unwraps to
-	// it, so the HTTP layer can map the whole class with one errors.Is check.
-	ErrInvalidRequest = errors.New("invalid request")
-	// ErrDuplicateClientOrderID means this client order id was already submitted.
-	ErrDuplicateClientOrderID = errors.New("duplicate client order id")
-	// ErrNotFound means no such record exists.
-	ErrNotFound = errors.New("record not found")
+	ErrInvalidRequest         = domainerr.ErrInvalidRequest
+	ErrDuplicateClientOrderID = domainerr.ErrDuplicateClientOrderID
+	ErrNotFound               = domainerr.ErrNotFound
 )
 
 // ValidationError names the offending field so the caller can fix its request
 // without guessing.
-type ValidationError struct {
-	Field   string
-	Message string
-}
-
-func (e ValidationError) Error() string {
-	return fmt.Sprintf("%s: %s", e.Field, e.Message)
-}
-
-// Unwrap ties every validation failure to ErrInvalidRequest.
-func (e ValidationError) Unwrap() error { return ErrInvalidRequest }
+type ValidationError = domainerr.ValidationError
 
 func invalid(field, message string) error {
-	return ValidationError{Field: field, Message: message}
+	return domainerr.Invalid(field, message)
 }
 
 // SubmitFailure carries the handles a caller needs to reconcile a withdrawal
