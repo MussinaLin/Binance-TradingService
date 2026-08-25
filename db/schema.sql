@@ -113,6 +113,10 @@ CREATE TABLE IF NOT EXISTS orders (
     -- Unused by market orders. Present now so that adding limit orders needs no
     -- schema change, which this file cannot make cheaply.
     price                NUMERIC(38,18) CHECK (price IS NULL OR price > 0),
+    -- Deliberately unconstrained, for the same reason as order_type above:
+    -- GTC/IOC/FOK is Binance's set, not ours, and this file has no
+    -- migrations, so a CHECK here would turn every future value into a
+    -- documented manual step. The domain validates it instead.
     time_in_force        TEXT,
 
     -- NOT Binance's order status. This answers one question: did our request
