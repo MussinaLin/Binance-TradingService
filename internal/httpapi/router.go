@@ -9,6 +9,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/gin-gonic/gin/binding"
 
+	"github.com/infquant/binance-trading-service/internal/trade"
 	"github.com/infquant/binance-trading-service/internal/wallet"
 )
 
@@ -23,18 +24,27 @@ type WalletService interface {
 	ListDeposits(ctx context.Context, q wallet.DepositQuery) ([]wallet.Deposit, error)
 }
 
+// TradeService is the slice of the trading domain the HTTP layer uses. Declaring
+// it here lets handler tests run against a fake without a database or Binance.
+type TradeService interface {
+	PlaceOrder(ctx context.Context, in trade.PlaceOrder) (trade.Order, error)
+	GetOrder(ctx context.Context, clientOrderID string) (trade.Order, error)
+	ListOrders(ctx context.Context, q trade.OrderQuery) ([]trade.Order, error)
+}
+
 // NewRouter builds the gin engine with every route and middleware registered.
 //
 // There is deliberately no authentication middleware: this service is protected
 // by network isolation, and its port must never be exposed outside the internal
 // network. Adding an API-key or mTLS layer means inserting one handler into the
 // chain below.
-func NewRouter(svc WalletService, pinger Pinger, logger *slog.Logger) *gin.Engine {
+func NewRouter(svc WalletService, tradeSvc TradeService, pinger Pinger, logger *slog.Logger) *gin.Engine {
 	// A caller sending addressTag or memo instead of address_tag must not get a
 	// silent 201 with the field dropped: on XRP, XLM, EOS, ATOM and BNB-BEP2 a
-	// missing destination tag is routinely unrecoverable fund loss. gin's default
-	// JSON decoder silently ignores fields it does not recognise; this rejects
-	// them with a 400 instead.
+	// missing destination tag is routinely unrecoverable fund loss. The same
+	// applies to an order: quoteOrderQty instead of quote_order_qty would place
+	// an order with no quantity at all. gin's default JSON decoder silently
+	// ignores fields it does not recognise; this rejects them with a 400 instead.
 	binding.EnableDecoderDisallowUnknownFields = true
 
 	engine := gin.New()
@@ -60,9 +70,7 @@ func NewRouter(svc WalletService, pinger Pinger, logger *slog.Logger) *gin.Engin
 	engine.GET("/healthz", health.healthz)
 	engine.GET("/readyz", health.readyz)
 
-	// Task 10 registers the /v1 routes here. Until then the service exposes only
-	// health endpoints, and /v1/* correctly falls through to NoRoute.
-	registerV1Routes(engine, svc)
+	registerV1Routes(engine, svc, tradeSvc)
 
 	return engine
 }

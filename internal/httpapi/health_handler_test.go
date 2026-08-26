@@ -25,7 +25,7 @@ func discardLogger() *slog.Logger {
 func newTestRouter(t *testing.T, svc WalletService, pinger Pinger) *gin.Engine {
 	t.Helper()
 	gin.SetMode(gin.TestMode)
-	return NewRouter(svc, pinger, discardLogger())
+	return NewRouter(svc, &fakeTradeService{}, pinger, discardLogger())
 }
 
 func TestHealthzIsAlwaysOK(t *testing.T) {
