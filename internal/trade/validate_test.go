@@ -55,17 +55,21 @@ func TestValidatePlaceOrderRequiresExactlyOneQuantityMode(t *testing.T) {
 	both.Quantity = decP("0.001")
 	err := validatePlaceOrder(both, allowed)
 	require.ErrorIs(t, err, ErrInvalidRequest)
-	assert.Contains(t, err.Error(), "quantity")
+	assert.Contains(t, err.Error(), "not both")
 
 	neither := marketOrder()
 	neither.QuoteOrderQty = nil
 	err = validatePlaceOrder(neither, allowed)
 	require.ErrorIs(t, err, ErrInvalidRequest)
-	assert.Contains(t, err.Error(), "quantity")
+	assert.Contains(t, err.Error(), "one of")
 }
 
 func TestValidatePlaceOrderRejectsNonPositiveAmounts(t *testing.T) {
 	allowed := allowlist("BTCUSDT")
+
+	// The two checks in validateMarketFields are independent, so both must be able
+	// to reject on their own. All four combinations are tested: each field is
+	// tested both zero and negative.
 
 	zero := marketOrder()
 	zero.QuoteOrderQty = decP("0")
@@ -75,6 +79,15 @@ func TestValidatePlaceOrderRejectsNonPositiveAmounts(t *testing.T) {
 	negative.QuoteOrderQty = nil
 	negative.Quantity = decP("-1")
 	assert.ErrorIs(t, validatePlaceOrder(negative, allowed), ErrInvalidRequest)
+
+	zeroQuantity := marketOrder()
+	zeroQuantity.QuoteOrderQty = nil
+	zeroQuantity.Quantity = decP("0")
+	assert.ErrorIs(t, validatePlaceOrder(zeroQuantity, allowed), ErrInvalidRequest)
+
+	negativeQuote := marketOrder()
+	negativeQuote.QuoteOrderQty = decP("-1")
+	assert.ErrorIs(t, validatePlaceOrder(negativeQuote, allowed), ErrInvalidRequest)
 }
 
 func TestValidatePlaceOrderEnforcesSymbolAllowlist(t *testing.T) {
@@ -95,6 +108,12 @@ func TestValidatePlaceOrderMatchesAllowlistCaseInsensitively(t *testing.T) {
 	order.Symbol = "btcusdt"
 
 	assert.NoError(t, validatePlaceOrder(order, allowlist("BTCUSDT")))
+
+	// The HTTP layer does not trim, so the domain must. Trim is pinned by this case.
+	trimmed := marketOrder()
+	trimmed.Symbol = " btcusdt "
+
+	assert.NoError(t, validatePlaceOrder(trimmed, allowlist("BTCUSDT")))
 }
 
 func TestValidatePlaceOrderRejectsUnknownSideAndType(t *testing.T) {
