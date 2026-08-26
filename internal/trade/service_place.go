@@ -1,0 +1,404 @@
+package trade
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log/slog"
+	"strings"
+	"time"
+
+	"github.com/shopspring/decimal"
+
+	"github.com/infquant/binance-trading-service/internal/binance"
+	"github.com/infquant/binance-trading-service/internal/store"
+)
+
+// bookkeepingWriteTimeout bounds the post-answer writes (MarkSubmitted,
+// MarkFailed). They run on a context detached from the caller's, so this is the
+// only thing that can still bound them.
+const bookkeepingWriteTimeout = 5 * time.Second
+
+// PlaceOrder places an order on Binance using a write-then-call flow.
+//
+//  1. validate, so a bad request creates nothing and reaches nothing
+//  2. write a row in 'pending' state, which also enforces idempotency
+//  3. call Binance exactly once, never retried
+//  4. on success, record the order id and the execution snapshot
+//  5. on an answer from Binance declining the request, move to 'failed'
+//  6. on a network failure or a 5xx, LEAVE THE ROW PENDING
+//
+// Step 6 is the reason this table exists. A timeout does not tell us whether the
+// order was delivered, and 'pending' is the durable record of that uncertainty.
+// Binance's newClientOrderId does not rescue us here: it rejects a reused id only
+// while the previous order is still open, and a market order is never still open,
+// so a retry would place a second order. Resolve an unknown outcome by querying
+// the order, which GetOrder does.
+func (s *Service) PlaceOrder(ctx context.Context, in PlaceOrder) (Order, error) {
+	if err := validatePlaceOrder(in, s.allowedSymbols); err != nil {
+		return Order{}, err
+	}
+
+	// Binance expects upper-case symbols and sides.
+	in.Symbol = strings.ToUpper(strings.TrimSpace(in.Symbol))
+	in.Side = Side(strings.ToUpper(strings.TrimSpace(string(in.Side))))
+	in.Type = OrderType(strings.ToUpper(strings.TrimSpace(string(in.Type))))
+
+	clientOrderID := in.ClientOrderID
+	if clientOrderID == "" {
+		clientOrderID = s.newID()
+	}
+
+	// Amounts cross every boundary as exact decimal strings.
+	quantity := amountString(in.Quantity)
+	quoteOrderQty := amountString(in.QuoteOrderQty)
+	price := amountString(in.Price)
+	timeInForce := timeInForceString(in.TimeInForce)
+
+	payload, err := auditPayload(in, clientOrderID, quantity, quoteOrderQty, price, timeInForce)
+	if err != nil {
+		return Order{}, err
+	}
+
+	rec, err := s.repo.Create(ctx, store.CreateOrderParams{
+		AccountID:      s.accountID,
+		ClientOrderID:  clientOrderID,
+		Symbol:         in.Symbol,
+		Side:           string(in.Side),
+		OrderType:      string(in.Type),
+		Quantity:       in.Quantity,
+		QuoteOrderQty:  in.QuoteOrderQty,
+		Price:          in.Price,
+		TimeInForce:    optionalString(timeInForce),
+		RequestPayload: payload,
+	})
+	if err != nil {
+		if errors.Is(err, store.ErrDuplicateClientOrderID) {
+			return Order{}, s.duplicateSubmissionError(ctx, clientOrderID)
+		}
+		return Order{}, fmt.Errorf("record order: %w", err)
+	}
+
+	s.logger.Info("placing order",
+		slog.String("client_order_id", clientOrderID),
+		slog.String("symbol", in.Symbol),
+		slog.String("side", string(in.Side)),
+		slog.String("type", string(in.Type)),
+		slog.String("quantity", quantity),
+		slog.String("quote_order_qty", quoteOrderQty))
+
+	// Exactly one attempt. NewOrder is marked noRetry inside the client.
+	resp, submitErr := s.client.NewOrder(ctx, binance.NewOrderRequest{
+		Symbol:           in.Symbol,
+		Side:             string(in.Side),
+		Type:             string(in.Type),
+		Quantity:         quantity,
+		QuoteOrderQty:    quoteOrderQty,
+		Price:            price,
+		TimeInForce:      timeInForce,
+		NewClientOrderID: clientOrderID,
+	})
+	if submitErr != nil {
+		s.recordSubmitFailure(ctx, clientOrderID, submitErr)
+		return Order{}, &SubmitFailure{ClientOrderID: clientOrderID, Err: submitErr}
+	}
+
+	snapshot, err := snapshotFromResponse(resp)
+	if err != nil {
+		// Binance accepted the order; we cannot parse its own figures back. The
+		// order exists, so this must be reported as such, never as a failure to
+		// place it.
+		return Order{}, &SubmitFailure{
+			ClientOrderID:  clientOrderID,
+			BinanceOrderID: &resp.OrderID,
+			Err: fmt.Errorf("order was placed on binance as %d but its response could not be parsed, "+
+				"client order id %s needs reconciliation: %w", resp.OrderID, clientOrderID, err),
+		}
+	}
+
+	rawResponse, err := json.Marshal(resp)
+	if err != nil {
+		return Order{}, &SubmitFailure{
+			ClientOrderID:  clientOrderID,
+			BinanceOrderID: &resp.OrderID,
+			Err: fmt.Errorf("order was placed on binance as %d but encoding its response failed, "+
+				"client order id %s needs reconciliation: %w", resp.OrderID, clientOrderID, err),
+		}
+	}
+
+	// From here on Binance has already answered, so this write must not be at the
+	// mercy of a caller who has already given up: a client-side timeout must not
+	// turn a placed order into an unrecorded one.
+	writeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), bookkeepingWriteTimeout)
+	defer cancel()
+	if err := s.repo.MarkSubmitted(writeCtx, store.MarkOrderSubmittedParams{
+		ClientOrderID:      clientOrderID,
+		BinanceOrderID:     resp.OrderID,
+		OrderStatus:        resp.Status,
+		ExecutedQty:        snapshot.executedQty,
+		CumulativeQuoteQty: snapshot.cumulativeQuoteQty,
+		TransactTime:       snapshot.transactTime,
+		ResponsePayload:    rawResponse,
+	}); err != nil {
+		// The order IS placed; only our bookkeeping failed. Report the error so
+		// the caller knows the record may be stale, but never imply the order did
+		// not happen.
+		return Order{}, &SubmitFailure{
+			ClientOrderID:  clientOrderID,
+			BinanceOrderID: &resp.OrderID,
+			Err: fmt.Errorf(
+				"order was placed on binance as %d but recording it failed, "+
+					"client order id %s needs reconciliation: %w", resp.OrderID, clientOrderID, err),
+		}
+	}
+
+	s.logger.Info("order placed",
+		slog.String("client_order_id", clientOrderID),
+		slog.Int64("binance_order_id", resp.OrderID),
+		slog.String("order_status", resp.Status),
+		slog.String("executed_qty", snapshot.executedQty.String()),
+		slog.String("cumulative_quote_qty", snapshot.cumulativeQuoteQty.String()))
+
+	order := orderFromRecord(rec)
+	order.SubmitState = SubmitStateSubmitted
+	order.BinanceOrderID = &resp.OrderID
+	applySnapshot(&order, resp.Status, snapshot)
+	order.Fills = snapshot.fills
+
+	return order, nil
+}
+
+// recordSubmitFailure decides what a failed Binance call means for the row.
+//
+// If Binance answered and declined -- a business rejection, an auth failure, or a
+// rate limit -- the order definitively did not execute, so the row is 'failed'.
+// If the call never got a well-formed answer, or Binance returned 5xx, the
+// outcome is unknown and the row stays 'pending'.
+func (s *Service) recordSubmitFailure(ctx context.Context, clientOrderID string, submitErr error) {
+	var apiErr *binance.APIError
+	if !errors.As(submitErr, &apiErr) {
+		s.logger.Warn("order submission failed with an unrecognised error; row left pending",
+			slog.String("client_order_id", clientOrderID),
+			slog.String("error", submitErr.Error()))
+		return // unknown shape; treat as unknown outcome
+	}
+
+	switch apiErr.Kind {
+	case binance.ErrKindRejected, binance.ErrKindAuth, binance.ErrKindRateLimit:
+		s.logger.Info("order declined by binance",
+			slog.String("client_order_id", clientOrderID),
+			slog.Int("binance_code", apiErr.Code),
+			slog.String("kind", apiErr.Kind.String()))
+
+		// Best effort: the caller already has the real error, and losing this
+		// bookkeeping update is less bad than masking the Binance failure. It
+		// must not be silent, though, so a stuck-pending row can still be
+		// diagnosed. This write runs after Binance has already answered, so it
+		// must not inherit a caller context that may already be cancelled.
+		writeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), bookkeepingWriteTimeout)
+		defer cancel()
+		if err := s.repo.MarkFailed(writeCtx, clientOrderID, apiErr.Code, apiErr.Msg); err != nil {
+			s.logger.Warn("failed to record order failure; row may be left pending",
+				slog.String("client_order_id", clientOrderID),
+				slog.Int("binance_code", apiErr.Code),
+				slog.String("error", err.Error()))
+		}
+	case binance.ErrKindNetwork, binance.ErrKindServer:
+		// Deliberately leave the row pending: we do not know whether the order
+		// was placed. Do not "tidy up" this branch.
+		s.logger.Warn("order outcome unknown; row left pending for reconciliation",
+			slog.String("client_order_id", clientOrderID),
+			slog.String("kind", apiErr.Kind.String()),
+			slog.Int("http_status", apiErr.HTTPStatus))
+	}
+}
+
+// duplicateSubmissionError builds the error returned for a repeat
+// client_order_id, fetching the original record so the caller can learn what
+// happened the first time. If the fetch fails, the conflict is still returned
+// rather than masked -- only the enrichment is lost.
+func (s *Service) duplicateSubmissionError(ctx context.Context, clientOrderID string) error {
+	dup := &DuplicateSubmission{ClientOrderID: clientOrderID}
+
+	rec, err := s.repo.GetByClientOrderID(ctx, clientOrderID)
+	if err != nil {
+		return dup
+	}
+	order := orderFromRecord(rec)
+	dup.Existing = &order
+	return dup
+}
+
+// executionSnapshot is the parsed execution detail from a placement response.
+type executionSnapshot struct {
+	executedQty        decimal.Decimal
+	cumulativeQuoteQty decimal.Decimal
+	transactTime       time.Time
+	fills              []Fill
+}
+
+// snapshotFromResponse parses Binance's own figures. Binance sends every amount
+// as a string precisely so no precision is lost; it is parsed here, never
+// through a float.
+func snapshotFromResponse(resp binance.NewOrderResponse) (executionSnapshot, error) {
+	executedQty, err := parseBinanceAmount("executedQty", resp.ExecutedQty)
+	if err != nil {
+		return executionSnapshot{}, err
+	}
+	cumulativeQuoteQty, err := parseBinanceAmount("cummulativeQuoteQty", resp.CummulativeQuoteQty)
+	if err != nil {
+		return executionSnapshot{}, err
+	}
+
+	fills := make([]Fill, 0, len(resp.Fills))
+	for i, raw := range resp.Fills {
+		price, err := parseBinanceAmount(fmt.Sprintf("fills[%d].price", i), raw.Price)
+		if err != nil {
+			return executionSnapshot{}, err
+		}
+		qty, err := parseBinanceAmount(fmt.Sprintf("fills[%d].qty", i), raw.Qty)
+		if err != nil {
+			return executionSnapshot{}, err
+		}
+		commission, err := parseBinanceAmount(fmt.Sprintf("fills[%d].commission", i), raw.Commission)
+		if err != nil {
+			return executionSnapshot{}, err
+		}
+		fills = append(fills, Fill{
+			Price:           price,
+			Qty:             qty,
+			Commission:      commission,
+			CommissionAsset: raw.CommissionAsset,
+			TradeID:         raw.TradeID,
+		})
+	}
+
+	return executionSnapshot{
+		executedQty:        executedQty,
+		cumulativeQuoteQty: cumulativeQuoteQty,
+		transactTime:       time.UnixMilli(resp.TransactTime).UTC(),
+		fills:              fills,
+	}, nil
+}
+
+// applySnapshot fills in an Order's status trio and execution figures. Status,
+// StatusRaw, and StatusSource are set together so they can never disagree.
+func applySnapshot(order *Order, rawStatus string, snapshot executionSnapshot) {
+	status := OrderStatusFromBinance(rawStatus)
+	raw := rawStatus
+	source := StatusSourceSnapshot
+
+	order.Status = &status
+	order.StatusRaw = &raw
+	order.StatusSource = &source
+
+	executedQty := snapshot.executedQty
+	cumulativeQuoteQty := snapshot.cumulativeQuoteQty
+	transactTime := snapshot.transactTime
+
+	order.ExecutedQty = &executedQty
+	order.CumulativeQuoteQty = &cumulativeQuoteQty
+	order.TransactTime = &transactTime
+}
+
+// auditPayload records exactly what was sent, for audit, and gives future Binance
+// parameters somewhere to land without a schema change. It must never contain
+// credentials.
+func auditPayload(in PlaceOrder, clientOrderID, quantity, quoteOrderQty, price, timeInForce string) ([]byte, error) {
+	payload := map[string]any{
+		"symbol":          in.Symbol,
+		"side":            string(in.Side),
+		"type":            string(in.Type),
+		"client_order_id": clientOrderID,
+	}
+	for key, value := range map[string]string{
+		"quantity":        quantity,
+		"quote_order_qty": quoteOrderQty,
+		"price":           price,
+		"time_in_force":   timeInForce,
+	} {
+		if value != "" {
+			payload[key] = value
+		}
+	}
+
+	encoded, err := json.Marshal(payload)
+	if err != nil {
+		return nil, fmt.Errorf("encode audit payload: %w", err)
+	}
+	return encoded, nil
+}
+
+// orderFromRecord converts a stored row into the domain view. The status trio is
+// populated only when the row carries a snapshot.
+func orderFromRecord(rec store.OrderRecord) Order {
+	out := Order{
+		ClientOrderID:      rec.ClientOrderID,
+		SubmitState:        SubmitState(rec.SubmitState),
+		CreatedAt:          rec.CreatedAt,
+		Symbol:             rec.Symbol,
+		Side:               Side(rec.Side),
+		Type:               OrderType(rec.OrderType),
+		Quantity:           rec.Quantity,
+		QuoteOrderQty:      rec.QuoteOrderQty,
+		Price:              rec.Price,
+		BinanceOrderID:     rec.BinanceOrderID,
+		ExecutedQty:        rec.ExecutedQty,
+		CumulativeQuoteQty: rec.CumulativeQuoteQty,
+		TransactTime:       rec.TransactTime,
+		Fills:              []Fill{},
+		Info:               rec.BinanceErrorMsg,
+	}
+
+	if rec.TimeInForce != nil {
+		tif := TimeInForce(*rec.TimeInForce)
+		out.TimeInForce = &tif
+	}
+
+	if rec.OrderStatus != nil {
+		status := OrderStatusFromBinance(*rec.OrderStatus)
+		raw := *rec.OrderStatus
+		source := StatusSourceSnapshot
+		out.Status = &status
+		out.StatusRaw = &raw
+		out.StatusSource = &source
+	}
+
+	return out
+}
+
+// parseBinanceAmount converts one of Binance's string amounts to a decimal,
+// treating an absent value as zero. Binance omits some figures entirely on an
+// unfilled order rather than sending "0".
+func parseBinanceAmount(field, raw string) (decimal.Decimal, error) {
+	if strings.TrimSpace(raw) == "" {
+		return decimal.Zero, nil
+	}
+	d, err := decimal.NewFromString(raw)
+	if err != nil {
+		return decimal.Decimal{}, fmt.Errorf("parse binance %s %q: %w", field, raw, err)
+	}
+	return d, nil
+}
+
+func amountString(d *decimal.Decimal) string {
+	if d == nil {
+		return ""
+	}
+	return d.String()
+}
+
+func timeInForceString(t *TimeInForce) string {
+	if t == nil {
+		return ""
+	}
+	return string(*t)
+}
+
+func optionalString(s string) *string {
+	if s == "" {
+		return nil
+	}
+	return &s
+}
