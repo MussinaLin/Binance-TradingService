@@ -10,6 +10,8 @@ import (
 	"github.com/gin-gonic/gin"
 
 	"github.com/infquant/binance-trading-service/internal/binance"
+	"github.com/infquant/binance-trading-service/internal/domainerr"
+	"github.com/infquant/binance-trading-service/internal/trade"
 	"github.com/infquant/binance-trading-service/internal/wallet"
 )
 
@@ -20,6 +22,11 @@ var errPanic = errors.New("handler panicked")
 // "never leak internal error detail" rule: it exists precisely so a caller can
 // tell "your money moved, our bookkeeping did not" apart from an ordinary bug.
 const codeSubmittedButUnrecorded = "submitted_but_unrecorded"
+
+// codeOrderPlacedButUnrecorded is the order counterpart of
+// codeSubmittedButUnrecorded: Binance accepted the order and our own bookkeeping
+// write failed. It exists so a caller can tell that apart from an ordinary bug.
+const codeOrderPlacedButUnrecorded = "order_placed_but_unrecorded"
 
 // maxUpstreamMessageBytes bounds how much of a Binance error message reaches a
 // response body. Binance's own JSON error messages are always short; this only
@@ -34,6 +41,11 @@ type errorBody struct {
 	// learn what happened the first time. Present only for that one condition,
 	// and only when the record could be fetched.
 	Withdrawal *withdrawalResponse `json:"withdrawal,omitempty"`
+	// Order carries the record from the original submission on a duplicate
+	// client_order_id conflict (409), the counterpart of Withdrawal above.
+	// Present only for that one condition, and only when the record could be
+	// fetched.
+	Order *orderResponse `json:"order,omitempty"`
 }
 
 type errorDetail struct {
@@ -49,6 +61,9 @@ type errorDetail struct {
 	// BinanceWithdrawID is set only when Binance accepted the withdrawal and our
 	// own bookkeeping write then failed. Its presence means the money moved.
 	BinanceWithdrawID string `json:"binance_withdraw_id,omitempty"`
+	// BinanceOrderID is set only when Binance accepted the order and our own
+	// bookkeeping write then failed. Its presence means the order was placed.
+	BinanceOrderID *int64 `json:"binance_order_id,omitempty"`
 }
 
 // statusForError maps a domain or upstream error onto an HTTP status and a stable
@@ -62,11 +77,11 @@ type errorDetail struct {
 // reach -- so it gets its own code rather than folding into "internal_error".
 func statusForError(err error) (int, string) {
 	switch {
-	case errors.Is(err, wallet.ErrInvalidRequest):
+	case errors.Is(err, domainerr.ErrInvalidRequest):
 		return http.StatusBadRequest, "invalid_request"
-	case errors.Is(err, wallet.ErrDuplicateClientOrderID):
+	case errors.Is(err, domainerr.ErrDuplicateClientOrderID):
 		return http.StatusConflict, "duplicate_client_order_id"
-	case errors.Is(err, wallet.ErrNotFound):
+	case errors.Is(err, domainerr.ErrNotFound):
 		return http.StatusNotFound, "not_found"
 	}
 
@@ -90,6 +105,11 @@ func statusForError(err error) (int, string) {
 		return http.StatusInternalServerError, codeSubmittedButUnrecorded
 	}
 
+	var orderFailure *trade.SubmitFailure
+	if errors.As(err, &orderFailure) && orderFailure.BinanceOrderID != nil {
+		return http.StatusInternalServerError, codeOrderPlacedButUnrecorded
+	}
+
 	return http.StatusInternalServerError, "internal_error"
 }
 
@@ -109,10 +129,22 @@ func respondError(c *gin.Context, err error) {
 		body.Error.BinanceWithdrawID = submitFailure.BinanceWithdrawID
 	}
 
+	var orderFailure *trade.SubmitFailure
+	if errors.As(err, &orderFailure) {
+		body.Error.ClientOrderID = orderFailure.ClientOrderID
+		body.Error.BinanceOrderID = orderFailure.BinanceOrderID
+	}
+
 	var dup *wallet.DuplicateSubmission
 	if errors.As(err, &dup) && dup.Existing != nil {
 		resp := toWithdrawalResponse(*dup.Existing)
 		body.Withdrawal = &resp
+	}
+
+	var orderDup *trade.DuplicateSubmission
+	if errors.As(err, &orderDup) && orderDup.Existing != nil {
+		resp := toOrderResponse(*orderDup.Existing)
+		body.Order = &resp
 	}
 
 	var apiErr *binance.APIError
@@ -125,6 +157,14 @@ func respondError(c *gin.Context, err error) {
 			"the withdrawal was submitted to binance as %s but recording it failed; "+
 				"reconcile using client_order_id %s",
 			submitFailure.BinanceWithdrawID, submitFailure.ClientOrderID)
+	case code == codeOrderPlacedButUnrecorded:
+		// The same deliberate exception to "never leak detail" as its withdrawal
+		// counterpart: this message is manufactured here so the caller does not
+		// mistake a bookkeeping failure for an order that never happened.
+		body.Error.Message = fmt.Sprintf(
+			"the order was placed on binance as %d but recording it failed; "+
+				"reconcile using client_order_id %s",
+			*orderFailure.BinanceOrderID, orderFailure.ClientOrderID)
 	case status == http.StatusInternalServerError:
 		// Never leak internal detail: it can carry connection strings and
 		// credentials. The log has the real message.
