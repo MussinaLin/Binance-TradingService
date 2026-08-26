@@ -243,3 +243,102 @@ func TestListOrdersFiltersAndOrdersNewestFirst(t *testing.T) {
 	assert.NotNil(t, empty)
 	assert.Empty(t, empty)
 }
+
+// TestListOrdersFiltersEveryField is Finding 4's repository-side coverage: the
+// cross-boundary review found that Side, OrderType, OrderStatus,
+// BinanceOrderID, StartTime, and EndTime reached ListOrders (orders.sql) with
+// no integration test exercising any of them against real Postgres -- only
+// Symbol and SubmitState were covered. This seeds two rows that differ on
+// every one of those fields and asserts each filter alone narrows to the
+// right row.
+func TestListOrdersFiltersEveryField(t *testing.T) {
+	repo, _ := testOrderRepo(t)
+	ctx := context.Background()
+
+	symbol := uniqueSymbol(t)
+	buyMarketFilled := uniqueClientOrderID(t)
+	sellLimitNew := uniqueClientOrderID(t)
+
+	_, err := repo.Create(ctx, CreateOrderParams{
+		AccountID: "default", ClientOrderID: buyMarketFilled,
+		Symbol: symbol, Side: "BUY", OrderType: "MARKET",
+		QuoteOrderQty: decPtr("100"), RequestPayload: []byte(`{}`),
+	})
+	require.NoError(t, err)
+	require.NoError(t, repo.MarkSubmitted(ctx, MarkOrderSubmittedParams{
+		ClientOrderID:      buyMarketFilled,
+		BinanceOrderID:     111111,
+		OrderStatus:        "FILLED",
+		ExecutedQty:        decimal.RequireFromString("0.001"),
+		CumulativeQuoteQty: decimal.RequireFromString("100"),
+		TransactTime:       time.Now().UTC(),
+		ResponsePayload:    []byte(`{}`),
+	}))
+
+	time.Sleep(10 * time.Millisecond)
+
+	_, err = repo.Create(ctx, CreateOrderParams{
+		AccountID: "default", ClientOrderID: sellLimitNew,
+		Symbol: symbol, Side: "SELL", OrderType: "LIMIT",
+		Quantity: decPtr("0.5"), RequestPayload: []byte(`{}`),
+	})
+	require.NoError(t, err)
+	require.NoError(t, repo.MarkSubmitted(ctx, MarkOrderSubmittedParams{
+		ClientOrderID:      sellLimitNew,
+		BinanceOrderID:     222222,
+		OrderStatus:        "NEW",
+		ExecutedQty:        decimal.Zero,
+		CumulativeQuoteQty: decimal.Zero,
+		TransactTime:       time.Now().UTC(),
+		ResponsePayload:    []byte(`{}`),
+	}))
+
+	// created_at is assigned by the database's own now(), not the test
+	// process's clock, so the window bounds below are derived from what the
+	// database actually recorded rather than from client-side wall-clock
+	// timestamps -- the two can disagree by more than the gap between these
+	// two rows, which is exactly what made this window flaky before.
+	first, err := repo.GetByClientOrderID(ctx, buyMarketFilled)
+	require.NoError(t, err)
+	second, err := repo.GetByClientOrderID(ctx, sellLimitNew)
+	require.NoError(t, err)
+	require.True(t, second.CreatedAt.After(first.CreatedAt),
+		"the 10ms sleep between the two Create calls must be reflected in created_at")
+
+	windowStart := first.CreatedAt.Add(1 * time.Millisecond)
+	windowEnd := second.CreatedAt.Add(1 * time.Hour)
+
+	sym := symbol
+
+	side := "SELL"
+	bySide, err := repo.List(ctx, OrderListFilter{Symbol: &sym, Side: &side, Limit: 10})
+	require.NoError(t, err)
+	require.Len(t, bySide, 1)
+	assert.Equal(t, sellLimitNew, bySide[0].ClientOrderID)
+
+	orderType := "LIMIT"
+	byType, err := repo.List(ctx, OrderListFilter{Symbol: &sym, OrderType: &orderType, Limit: 10})
+	require.NoError(t, err)
+	require.Len(t, byType, 1)
+	assert.Equal(t, sellLimitNew, byType[0].ClientOrderID)
+
+	status := "FILLED"
+	byStatus, err := repo.List(ctx, OrderListFilter{Symbol: &sym, OrderStatus: &status, Limit: 10})
+	require.NoError(t, err)
+	require.Len(t, byStatus, 1)
+	assert.Equal(t, buyMarketFilled, byStatus[0].ClientOrderID)
+
+	binanceID := int64(222222)
+	byBinanceID, err := repo.List(ctx, OrderListFilter{Symbol: &sym, BinanceOrderID: &binanceID, Limit: 10})
+	require.NoError(t, err)
+	require.Len(t, byBinanceID, 1)
+	assert.Equal(t, sellLimitNew, byBinanceID[0].ClientOrderID)
+
+	// [windowStart, windowEnd] brackets only the second row's created_at.
+	byWindow, err := repo.List(ctx, OrderListFilter{
+		Symbol: &sym, StartTime: &windowStart, EndTime: &windowEnd, Limit: 10,
+	})
+	require.NoError(t, err)
+	require.Len(t, byWindow, 1)
+	assert.Equal(t, sellLimitNew, byWindow[0].ClientOrderID)
+}

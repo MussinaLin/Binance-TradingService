@@ -210,6 +210,23 @@ func (f *fakeOrderRepo) List(_ context.Context, filter store.OrderListFilter) ([
 		if filter.Side != nil && rec.Side != *filter.Side {
 			continue
 		}
+		if filter.OrderType != nil && rec.OrderType != *filter.OrderType {
+			continue
+		}
+		// The column stores Binance's own string ("FILLED", not "filled"); a
+		// nil rec.OrderStatus (no snapshot yet) never matches a real filter.
+		if filter.OrderStatus != nil && (rec.OrderStatus == nil || *rec.OrderStatus != *filter.OrderStatus) {
+			continue
+		}
+		if filter.BinanceOrderID != nil && (rec.BinanceOrderID == nil || *rec.BinanceOrderID != *filter.BinanceOrderID) {
+			continue
+		}
+		if filter.StartTime != nil && rec.CreatedAt.Before(*filter.StartTime) {
+			continue
+		}
+		if filter.EndTime != nil && rec.CreatedAt.After(*filter.EndTime) {
+			continue
+		}
 		matched = append(matched, *rec)
 	}
 

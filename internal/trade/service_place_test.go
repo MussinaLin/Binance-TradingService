@@ -388,6 +388,161 @@ func TestPlaceOrderStillReports409WhenOriginalCannotBeFetched(t *testing.T) {
 	assert.Nil(t, dup.Existing)
 }
 
+func TestPlaceOrderLeavesRowPendingWhenResponseDoesNotIdentifyAnOrder(t *testing.T) {
+	// A 2xx body that is actually a Binance/proxy error envelope, e.g.
+	// {"code":-1121,"msg":"Invalid symbol."}, decodes into an all-zero
+	// NewOrderResponse: encoding/json ignores the unknown "code"/"msg" keys, and
+	// internal/binance/client.go returns err == nil for any status below 400.
+	// This is Finding 1: without the guard in PlaceOrder, this would be recorded
+	// as 'submitted' with binance_order_id 0 -- a non-placement recorded as a
+	// placement, the one direction reconciliation cannot recover from.
+	resp := binance.NewOrderResponse{} // OrderID == 0, Status == ""
+	client := &fakeSpotClient{newOrderResp: resp}
+	repo := newFakeOrderRepo()
+	svc := testService(client, repo)
+
+	_, err := svc.PlaceOrder(context.Background(), marketOrder())
+	require.Error(t, err)
+
+	// Exactly one attempt was made, and the row must stay pending -- the
+	// outcome is unknown, not a failure.
+	assert.Equal(t, 1, client.newOrderCallCount())
+	assert.Equal(t, "pending", repo.state("generated-id"))
+
+	var submitFailure *SubmitFailure
+	require.ErrorAs(t, err, &submitFailure)
+	assert.Equal(t, "generated-id", submitFailure.ClientOrderID)
+	assert.Nil(t, submitFailure.BinanceOrderID)
+
+	// The message must claim neither that the order was placed nor that it was
+	// not -- only that the outcome is unknown.
+	assert.NotContains(t, err.Error(), "was placed on binance")
+	assert.Contains(t, err.Error(), "unknown")
+
+	// This must not be classified as a Binance business rejection: doing so
+	// would route it to recordSubmitFailure's 'failed' branch and assert the
+	// order definitively did not happen, which we cannot know.
+	var apiErr *binance.APIError
+	assert.False(t, errors.As(err, &apiErr))
+}
+
+func TestPlaceOrderLeavesRowPendingWhenResponseHasOrderIDButNoStatus(t *testing.T) {
+	// Mirror case: an order id is present but the status is empty. Both fields
+	// are required to trust the response identifies a real placed order.
+	resp := binance.NewOrderResponse{OrderID: 28}
+	client := &fakeSpotClient{newOrderResp: resp}
+	repo := newFakeOrderRepo()
+	svc := testService(client, repo)
+
+	_, err := svc.PlaceOrder(context.Background(), marketOrder())
+	require.Error(t, err)
+
+	assert.Equal(t, 1, client.newOrderCallCount())
+	assert.Equal(t, "pending", repo.state("generated-id"))
+
+	var submitFailure *SubmitFailure
+	require.ErrorAs(t, err, &submitFailure)
+	assert.Nil(t, submitFailure.BinanceOrderID)
+}
+
+func TestGetOrderDecodesFillsFromResponsePayload(t *testing.T) {
+	// Finding 3: response_payload is written at placement but was never read
+	// back anywhere in internal/trade, so GET /v1/orders/{id} always returned
+	// "fills": [] even for an order this service itself placed with real fills.
+	payload := []byte(`{
+		"orderId": 28,
+		"status": "FILLED",
+		"fills": [
+			{"price":"43281.38000000","qty":"0.00231000","commission":"0.00009990","commissionAsset":"BNB","tradeId":56},
+			{"price":"43282.00000000","qty":"0.00010000","commission":"0.00000434","commissionAsset":"BNB","tradeId":57}
+		]
+	}`)
+	rec := submittedRecord("cid-1")
+	rec.ResponsePayload = payload
+	repo := newFakeOrderRepo()
+	repo.seed(rec)
+	svc := testService(&fakeSpotClient{queryOrderErr: errors.New("offline")}, repo)
+
+	order, err := svc.GetOrder(context.Background(), "cid-1")
+	require.NoError(t, err)
+
+	require.Len(t, order.Fills, 2)
+	assert.Equal(t, "43281.38", order.Fills[0].Price.String())
+	assert.Equal(t, "0.00231", order.Fills[0].Qty.String())
+	assert.Equal(t, "0.0000999", order.Fills[0].Commission.String())
+	assert.Equal(t, "BNB", order.Fills[0].CommissionAsset)
+	assert.Equal(t, int64(56), order.Fills[0].TradeID)
+	assert.Equal(t, "43282", order.Fills[1].Price.String())
+	assert.Equal(t, int64(57), order.Fills[1].TradeID)
+}
+
+func TestListOrdersDecodesFillsFromResponsePayload(t *testing.T) {
+	payload := []byte(`{"orderId":28,"status":"FILLED","fills":[
+		{"price":"43281.38000000","qty":"0.00231000","commission":"0.00009990","commissionAsset":"BNB","tradeId":56}
+	]}`)
+	rec := submittedRecord("cid-1")
+	rec.ResponsePayload = payload
+	repo := newFakeOrderRepo()
+	repo.seed(rec)
+	svc := testService(&fakeSpotClient{}, repo)
+
+	orders, err := svc.ListOrders(context.Background(), OrderQuery{})
+	require.NoError(t, err)
+	require.Len(t, orders, 1)
+	require.Len(t, orders[0].Fills, 1)
+	assert.Equal(t, "43281.38", orders[0].Fills[0].Price.String())
+}
+
+func TestGetOrderReturnsEmptyFillsForNilResponsePayload(t *testing.T) {
+	rec := submittedRecord("cid-1")
+	rec.ResponsePayload = nil
+	repo := newFakeOrderRepo()
+	repo.seed(rec)
+	svc := testService(&fakeSpotClient{queryOrderErr: errors.New("offline")}, repo)
+
+	order, err := svc.GetOrder(context.Background(), "cid-1")
+	require.NoError(t, err)
+
+	assert.NotNil(t, order.Fills, "must be [] never nil, so the HTTP layer renders [] not null")
+	assert.Empty(t, order.Fills)
+}
+
+func TestGetOrderSurvivesCorruptResponsePayload(t *testing.T) {
+	rec := submittedRecord("cid-1")
+	rec.ResponsePayload = []byte(`{not valid json`)
+	repo := newFakeOrderRepo()
+	repo.seed(rec)
+	svc := testService(&fakeSpotClient{queryOrderErr: errors.New("offline")}, repo)
+
+	// A corrupt audit blob must not make the order unreadable: enrichment (here,
+	// decoding fills back out of storage) is additive, the same principle that
+	// governs overlayLiveStatus.
+	order, err := svc.GetOrder(context.Background(), "cid-1")
+	require.NoError(t, err)
+	assert.NotNil(t, order.Fills)
+	assert.Empty(t, order.Fills)
+}
+
+// TestGetOrderSurvivesUnparsableFillAmount is the sibling case: the payload is
+// valid JSON but one fill's amount is not a valid decimal. This exercises
+// parseFills's error return inside fillsFromResponsePayload specifically
+// (distinct from the top-level json.Unmarshal failure above), pinning that it
+// is swallowed the same way rather than failing the read.
+func TestGetOrderSurvivesUnparsableFillAmount(t *testing.T) {
+	rec := submittedRecord("cid-1")
+	rec.ResponsePayload = []byte(`{"orderId":28,"status":"FILLED","fills":[
+		{"price":"not-a-number","qty":"0.001","commission":"0","commissionAsset":"BNB","tradeId":1}
+	]}`)
+	repo := newFakeOrderRepo()
+	repo.seed(rec)
+	svc := testService(&fakeSpotClient{queryOrderErr: errors.New("offline")}, repo)
+
+	order, err := svc.GetOrder(context.Background(), "cid-1")
+	require.NoError(t, err)
+	assert.NotNil(t, order.Fills)
+	assert.Empty(t, order.Fills)
+}
+
 func TestPlaceOrderRecordsUnknownBinanceStatus(t *testing.T) {
 	resp := filledResponse()
 	resp.Status = "SOMETHING_BINANCE_INVENTED"

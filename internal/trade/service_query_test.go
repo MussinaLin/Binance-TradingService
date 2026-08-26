@@ -101,6 +101,53 @@ func TestGetOrderResolvesPendingRow(t *testing.T) {
 	assert.Equal(t, StatusSourceLive, *order.StatusSource)
 }
 
+func TestGetOrderIgnoresAllZeroLiveResponse(t *testing.T) {
+	// Finding 2: a 2xx body that decodes to an all-zero OrderStatusRecord (the
+	// same failure mode as Finding 1, on the query side) must not overwrite a
+	// good stored snapshot with an "unknown"/zeroed one labelled as fresher.
+	client := &fakeSpotClient{queryOrderResp: binance.OrderStatusRecord{}}
+	repo := newFakeOrderRepo()
+	repo.seed(submittedRecord("cid-1"))
+	svc := testService(client, repo)
+
+	order, err := svc.GetOrder(context.Background(), "cid-1")
+	require.NoError(t, err)
+
+	assert.Equal(t, 1, client.queryOrderCallCount())
+	require.NotNil(t, order.StatusSource)
+	assert.Equal(t, StatusSourceSnapshot, *order.StatusSource, "stored snapshot must survive untouched")
+	require.NotNil(t, order.Status)
+	assert.Equal(t, OrderStatusFilled, *order.Status, "must not become unknown")
+	require.NotNil(t, order.ExecutedQty)
+	assert.Equal(t, "0.00231", order.ExecutedQty.String(), "must not be zeroed")
+	require.NotNil(t, order.CumulativeQuoteQty)
+	assert.Equal(t, "99.98", order.CumulativeQuoteQty.String())
+}
+
+func TestGetOrderIgnoresLiveResponseForADifferentOrder(t *testing.T) {
+	// A response naming a different client order id -- e.g. a proxy or Binance
+	// bug returning the wrong record -- must also be ignored rather than
+	// overwriting this order's snapshot.
+	client := &fakeSpotClient{queryOrderResp: binance.OrderStatusRecord{
+		Symbol: "BTCUSDT", OrderID: 999, Status: "FILLED",
+		ClientOrderID: "some-other-order",
+		ExecutedQty:   "1.00000000", CummulativeQuoteQty: "50000.00000000",
+	}}
+	repo := newFakeOrderRepo()
+	repo.seed(submittedRecord("cid-1"))
+	svc := testService(client, repo)
+
+	order, err := svc.GetOrder(context.Background(), "cid-1")
+	require.NoError(t, err)
+
+	require.NotNil(t, order.StatusSource)
+	assert.Equal(t, StatusSourceSnapshot, *order.StatusSource)
+	require.NotNil(t, order.BinanceOrderID)
+	assert.Equal(t, int64(28), *order.BinanceOrderID, "must not adopt the other order's id")
+	require.NotNil(t, order.ExecutedQty)
+	assert.Equal(t, "0.00231", order.ExecutedQty.String())
+}
+
 func TestGetOrderSwallowsEnrichmentFailure(t *testing.T) {
 	client := &fakeSpotClient{queryOrderErr: &binance.APIError{Kind: binance.ErrKindServer}}
 	repo := newFakeOrderRepo()
@@ -182,6 +229,107 @@ func TestListOrdersPassesFiltersThrough(t *testing.T) {
 	})
 	require.NoError(t, err)
 	assert.Len(t, orders, 1)
+}
+
+// TestListOrdersStatusFilterTranslatesToBinanceSpelling is Finding 4's core
+// assertion: orders.order_status stores Binance's raw string ("FILLED"), so a
+// domain Status filter (OrderStatusFilled, "filled") must reach the repository
+// translated to that spelling, not passed through unchanged. Before this test
+// existed, fakeOrderRepo.List did not even look at OrderStatus, so the
+// translation could be dropped, inverted, or applied to the wrong field and
+// every test in the repo would still pass.
+func TestListOrdersStatusFilterTranslatesToBinanceSpelling(t *testing.T) {
+	repo := newFakeOrderRepo()
+	repo.seed(submittedRecord("cid-filled")) // OrderStatus: "FILLED"
+	rejected := pendingRecord("cid-rejected")
+	rejected.SubmitState = string(SubmitStateFailed)
+	status := "REJECTED"
+	rejected.OrderStatus = &status
+	repo.seed(rejected)
+	svc := testService(&fakeSpotClient{}, repo)
+
+	filled := OrderStatusFilled
+	orders, err := svc.ListOrders(context.Background(), OrderQuery{Status: &filled})
+	require.NoError(t, err)
+
+	require.Len(t, orders, 1)
+	assert.Equal(t, "cid-filled", orders[0].ClientOrderID)
+	require.NotNil(t, orders[0].StatusRaw)
+	assert.Equal(t, "FILLED", *orders[0].StatusRaw)
+}
+
+// TestListOrdersEachFilterSelects pins that every field of
+// store.OrderListFilter actually narrows the result, one at a time. Without
+// this, a filter that silently stopped being wired through ListOrders (or was
+// wired to the wrong field) would still pass every other test in the suite.
+func TestListOrdersEachFilterSelects(t *testing.T) {
+	base := time.Date(2026, 8, 20, 0, 0, 0, 0, time.UTC)
+
+	buyMarketFilled := submittedRecord("cid-buy-market-filled")
+	buyMarketFilled.CreatedAt = base
+	repo := newFakeOrderRepo()
+	repo.seed(buyMarketFilled)
+
+	sellLimitNew := pendingRecord("cid-sell-limit-new")
+	sellLimitNew.Side = "SELL"
+	sellLimitNew.OrderType = "LIMIT"
+	sellLimitNew.SubmitState = string(SubmitStateSubmitted)
+	sellLimitNew.BinanceOrderID = i64P(99)
+	newStatus := "NEW"
+	sellLimitNew.OrderStatus = &newStatus
+	sellLimitNew.CreatedAt = base.Add(48 * time.Hour)
+	repo.seed(sellLimitNew)
+
+	svc := testService(&fakeSpotClient{}, repo)
+
+	side := SideSell
+	orders, err := svc.ListOrders(context.Background(), OrderQuery{Side: &side})
+	require.NoError(t, err)
+	require.Len(t, orders, 1)
+	assert.Equal(t, "cid-sell-limit-new", orders[0].ClientOrderID)
+
+	orderType := OrderTypeLimit
+	orders, err = svc.ListOrders(context.Background(), OrderQuery{Type: &orderType})
+	require.NoError(t, err)
+	require.Len(t, orders, 1)
+	assert.Equal(t, "cid-sell-limit-new", orders[0].ClientOrderID)
+
+	orders, err = svc.ListOrders(context.Background(), OrderQuery{BinanceOrderID: i64P(99)})
+	require.NoError(t, err)
+	require.Len(t, orders, 1)
+	assert.Equal(t, "cid-sell-limit-new", orders[0].ClientOrderID)
+
+	orders, err = svc.ListOrders(context.Background(), OrderQuery{BinanceOrderID: i64P(28)})
+	require.NoError(t, err)
+	require.Len(t, orders, 1)
+	assert.Equal(t, "cid-buy-market-filled", orders[0].ClientOrderID)
+
+	newDomainStatus := OrderStatusNew
+	orders, err = svc.ListOrders(context.Background(), OrderQuery{Status: &newDomainStatus})
+	require.NoError(t, err)
+	require.Len(t, orders, 1)
+	assert.Equal(t, "cid-sell-limit-new", orders[0].ClientOrderID)
+
+	pending := SubmitStatePending
+	orders, err = svc.ListOrders(context.Background(), OrderQuery{SubmitState: &pending})
+	require.NoError(t, err)
+	require.Empty(t, orders, "neither seeded record is pending")
+
+	// created_at window: only cid-buy-market-filled (at base) is inside
+	// [base, base+1h).
+	start := base
+	end := base.Add(time.Hour)
+	orders, err = svc.ListOrders(context.Background(), OrderQuery{StartTime: &start, EndTime: &end})
+	require.NoError(t, err)
+	require.Len(t, orders, 1)
+	assert.Equal(t, "cid-buy-market-filled", orders[0].ClientOrderID)
+
+	start2 := base.Add(24 * time.Hour)
+	end2 := base.Add(72 * time.Hour)
+	orders, err = svc.ListOrders(context.Background(), OrderQuery{StartTime: &start2, EndTime: &end2})
+	require.NoError(t, err)
+	require.Len(t, orders, 1)
+	assert.Equal(t, "cid-sell-limit-new", orders[0].ClientOrderID)
 }
 
 func TestListOrdersRejectsUnfilterableStatus(t *testing.T) {

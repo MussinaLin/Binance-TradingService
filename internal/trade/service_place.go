@@ -105,6 +105,38 @@ func (s *Service) PlaceOrder(ctx context.Context, in PlaceOrder) (Order, error) 
 		return Order{}, &SubmitFailure{ClientOrderID: clientOrderID, Err: submitErr}
 	}
 
+	// internal/binance/client.go treats any HTTP status below 400 as success and
+	// unmarshals the body without checking for a Binance `code` field.
+	// encoding/json silently ignores unknown keys, so a 2xx body that is actually
+	// an error envelope -- {"code":-1121,"msg":"..."} , whether from Binance
+	// itself or an intercepting proxy -- decodes into an all-zero
+	// NewOrderResponse and comes back here as submitErr == nil. Without this
+	// guard PlaceOrder would take the success path and write submit_state =
+	// 'submitted' for an order that was never placed: the inverse of the
+	// failure 'pending' exists to prevent, and the one direction reconciliation
+	// cannot recover from, because the row no longer looks unresolved.
+	//
+	// This is deliberately NOT reported via binance.APIError/Classify: Classify's
+	// default case is ErrKindRejected, which recordSubmitFailure routes to
+	// 'failed' -- asserting the order definitively did NOT happen. We do not
+	// know that. The order may exist under an id Binance's malformed response
+	// never told us. So the row is left pending (the same as a network/5xx
+	// failure) and the caller is pointed at GetOrder to resolve it.
+	if resp.OrderID == 0 || resp.Status == "" {
+		s.logger.Warn("order response did not identify an order; row left pending for reconciliation",
+			slog.String("client_order_id", clientOrderID),
+			slog.Int64("binance_order_id", resp.OrderID),
+			slog.String("order_status", resp.Status))
+		return Order{}, &SubmitFailure{
+			ClientOrderID: clientOrderID,
+			Err: fmt.Errorf(
+				"binance returned a successful-looking response for client order id %s "+
+					"that did not identify an order (order id %d, status %q); "+
+					"whether the order was placed is unknown and must be resolved by querying it",
+				clientOrderID, resp.OrderID, resp.Status),
+		}
+	}
+
 	snapshot, err := snapshotFromResponse(resp)
 	if err != nil {
 		// Binance accepted the order; we cannot parse its own figures back. The
@@ -145,7 +177,7 @@ func (s *Service) PlaceOrder(ctx context.Context, in PlaceOrder) (Order, error) 
 		slog.String("executed_qty", snapshot.executedQty.String()),
 		slog.String("cumulative_quote_qty", snapshot.cumulativeQuoteQty.String()))
 
-	order := orderFromRecord(rec)
+	order := s.orderFromRecord(rec)
 	order.SubmitState = SubmitStateSubmitted
 	order.BinanceOrderID = &resp.OrderID
 	applySnapshot(&order, resp.Status, snapshot)
@@ -245,7 +277,7 @@ func (s *Service) duplicateSubmissionError(ctx context.Context, clientOrderID st
 	if err != nil {
 		return dup
 	}
-	order := orderFromRecord(rec)
+	order := s.orderFromRecord(rec)
 	dup.Existing = &order
 	return dup
 }
@@ -271,27 +303,9 @@ func snapshotFromResponse(resp binance.NewOrderResponse) (executionSnapshot, err
 		return executionSnapshot{}, err
 	}
 
-	fills := make([]Fill, 0, len(resp.Fills))
-	for i, raw := range resp.Fills {
-		price, err := parseBinanceAmount(fmt.Sprintf("fills[%d].price", i), raw.Price)
-		if err != nil {
-			return executionSnapshot{}, err
-		}
-		qty, err := parseBinanceAmount(fmt.Sprintf("fills[%d].qty", i), raw.Qty)
-		if err != nil {
-			return executionSnapshot{}, err
-		}
-		commission, err := parseBinanceAmount(fmt.Sprintf("fills[%d].commission", i), raw.Commission)
-		if err != nil {
-			return executionSnapshot{}, err
-		}
-		fills = append(fills, Fill{
-			Price:           price,
-			Qty:             qty,
-			Commission:      commission,
-			CommissionAsset: raw.CommissionAsset,
-			TradeID:         raw.TradeID,
-		})
+	fills, err := parseFills(resp.Fills)
+	if err != nil {
+		return executionSnapshot{}, err
 	}
 
 	return executionSnapshot{
@@ -306,6 +320,36 @@ func snapshotFromResponse(resp binance.NewOrderResponse) (executionSnapshot, err
 		transactTime: time.UnixMilli(resp.TransactTime).UTC(),
 		fills:        fills,
 	}, nil
+}
+
+// parseFills converts Binance's fills array to the domain type. Shared by
+// snapshotFromResponse (parsing a fresh placement response) and
+// fillsFromResponsePayload (parsing response_payload back out of storage) so
+// the two can never disagree about how a fill decodes.
+func parseFills(raws []binance.OrderFill) ([]Fill, error) {
+	fills := make([]Fill, 0, len(raws))
+	for i, raw := range raws {
+		price, err := parseBinanceAmount(fmt.Sprintf("fills[%d].price", i), raw.Price)
+		if err != nil {
+			return nil, err
+		}
+		qty, err := parseBinanceAmount(fmt.Sprintf("fills[%d].qty", i), raw.Qty)
+		if err != nil {
+			return nil, err
+		}
+		commission, err := parseBinanceAmount(fmt.Sprintf("fills[%d].commission", i), raw.Commission)
+		if err != nil {
+			return nil, err
+		}
+		fills = append(fills, Fill{
+			Price:           price,
+			Qty:             qty,
+			Commission:      commission,
+			CommissionAsset: raw.CommissionAsset,
+			TradeID:         raw.TradeID,
+		})
+	}
+	return fills, nil
 }
 
 // applySnapshot fills in an Order's status trio and execution figures. Status,
@@ -356,9 +400,12 @@ func auditPayload(in PlaceOrder, clientOrderID, quantity, quoteOrderQty, price, 
 	return encoded, nil
 }
 
-// orderFromRecord converts a stored row into the domain view. The status trio is
-// populated only when the row carries a snapshot.
-func orderFromRecord(rec store.OrderRecord) Order {
+// orderFromRecord converts a stored row into the domain view. The status trio
+// is populated only when the row carries a snapshot.
+//
+// It is a method, not a free function, purely so Fills has a logger to report
+// through if response_payload cannot be decoded -- see fillsFromResponsePayload.
+func (s *Service) orderFromRecord(rec store.OrderRecord) Order {
 	out := Order{
 		ClientOrderID:      rec.ClientOrderID,
 		SubmitState:        SubmitState(rec.SubmitState),
@@ -373,7 +420,7 @@ func orderFromRecord(rec store.OrderRecord) Order {
 		ExecutedQty:        rec.ExecutedQty,
 		CumulativeQuoteQty: rec.CumulativeQuoteQty,
 		TransactTime:       rec.TransactTime,
-		Fills:              []Fill{},
+		Fills:              s.fillsFromResponsePayload(rec.ClientOrderID, rec.ResponsePayload),
 		Info:               rec.BinanceErrorMsg,
 	}
 
@@ -392,6 +439,42 @@ func orderFromRecord(rec store.OrderRecord) Order {
 	}
 
 	return out
+}
+
+// fillsFromResponsePayload decodes the fills back out of the stored
+// response_payload, which is exactly a marshalled binance.NewOrderResponse
+// (see MarkSubmitted). response_payload is the only durable record of
+// commission and fill prices -- Binance discards them after its own retention
+// window (see db/schema.sql) -- so this is what gives GET /v1/orders a read
+// path to them at all; without it, Fills was write-only.
+//
+// A NULL/empty payload (a pending or failed row was never submitted) and a
+// payload that fails to decode are both treated as absent fills rather than
+// as a reason to fail the read: this is the same "enrichment is additive"
+// principle that governs overlayLiveStatus -- a corrupt audit blob must not
+// make an order unreadable. The decode failure is not silent, though; it is
+// logged at Warn so a corrupt payload can still be found and investigated.
+func (s *Service) fillsFromResponsePayload(clientOrderID string, payload []byte) []Fill {
+	if len(payload) == 0 {
+		return []Fill{}
+	}
+
+	var resp binance.NewOrderResponse
+	if err := json.Unmarshal(payload, &resp); err != nil {
+		s.logger.Warn("stored response_payload could not be decoded; returning empty fills",
+			slog.String("client_order_id", clientOrderID),
+			slog.String("error", err.Error()))
+		return []Fill{}
+	}
+
+	fills, err := parseFills(resp.Fills)
+	if err != nil {
+		s.logger.Warn("stored response_payload fills could not be parsed; returning empty fills",
+			slog.String("client_order_id", clientOrderID),
+			slog.String("error", err.Error()))
+		return []Fill{}
+	}
+	return fills
 }
 
 // parseBinanceAmount converts one of Binance's string amounts to a decimal,

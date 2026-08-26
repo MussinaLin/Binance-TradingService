@@ -42,7 +42,7 @@ func (s *Service) GetOrder(ctx context.Context, clientOrderID string) (Order, er
 		return Order{}, fmt.Errorf("get order: %w", err)
 	}
 
-	order := orderFromRecord(rec)
+	order := s.orderFromRecord(rec)
 	s.overlayLiveStatus(ctx, &order)
 	return order, nil
 }
@@ -67,6 +67,26 @@ func (s *Service) overlayLiveStatus(ctx context.Context, order *Order) {
 	cumulativeQuoteQty, err := parseBinanceAmount("cummulativeQuoteQty", live.CummulativeQuoteQty)
 	if err != nil {
 		s.warnEnrichmentSwallowed(order.ClientOrderID, "live order status could not be parsed; returning our own record only", err)
+		return
+	}
+
+	// Guard against the same hole as PlaceOrder's (Finding 1 of the cross-
+	// boundary review): a 2xx body that decodes to an all-zero OrderStatusRecord
+	// -- or one that names a different order entirely -- must not overwrite a
+	// good stored snapshot. Without this, a stored FILLED/0.00231/99.98 snapshot
+	// would become status "unknown", zeroed amounts, and StatusSource "live" --
+	// labelled as fresher than the truth it just replaced, on the endpoint whose
+	// entire purpose is reconciliation. wallet.mergeLiveStatus cannot make this
+	// mistake because it keys a map by Binance id and `continue`s on no match;
+	// this is the equivalent check for a single-record overlay.
+	if live.OrderID == 0 || live.Status == "" {
+		s.warnEnrichmentSwallowed(order.ClientOrderID, "live order status did not identify an order; returning our own record only",
+			fmt.Errorf("order id %d, status %q", live.OrderID, live.Status))
+		return
+	}
+	if live.ClientOrderID != "" && live.ClientOrderID != order.ClientOrderID {
+		s.warnEnrichmentSwallowed(order.ClientOrderID, "live order status was for a different order; returning our own record only",
+			fmt.Errorf("response client order id %q", live.ClientOrderID))
 		return
 	}
 
@@ -176,7 +196,7 @@ func (s *Service) ListOrders(ctx context.Context, q OrderQuery) ([]Order, error)
 
 	out := make([]Order, 0, len(records))
 	for _, rec := range records {
-		out = append(out, orderFromRecord(rec))
+		out = append(out, s.orderFromRecord(rec))
 	}
 	return out, nil
 }
