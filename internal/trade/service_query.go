@@ -55,24 +55,18 @@ func (s *Service) overlayLiveStatus(ctx context.Context, order *Order) {
 		OrigClientOrderID: order.ClientOrderID,
 	})
 	if err != nil {
-		s.logger.Warn("live order status unavailable; returning our own record only",
-			slog.String("client_order_id", order.ClientOrderID),
-			slog.String("error", err.Error()))
+		s.warnEnrichmentSwallowed(order.ClientOrderID, "live order status unavailable; returning our own record only", err)
 		return
 	}
 
 	executedQty, err := parseBinanceAmount("executedQty", live.ExecutedQty)
 	if err != nil {
-		s.logger.Warn("live order status could not be parsed; returning our own record only",
-			slog.String("client_order_id", order.ClientOrderID),
-			slog.String("error", err.Error()))
+		s.warnEnrichmentSwallowed(order.ClientOrderID, "live order status could not be parsed; returning our own record only", err)
 		return
 	}
 	cumulativeQuoteQty, err := parseBinanceAmount("cummulativeQuoteQty", live.CummulativeQuoteQty)
 	if err != nil {
-		s.logger.Warn("live order status could not be parsed; returning our own record only",
-			slog.String("client_order_id", order.ClientOrderID),
-			slog.String("error", err.Error()))
+		s.warnEnrichmentSwallowed(order.ClientOrderID, "live order status could not be parsed; returning our own record only", err)
 		return
 	}
 
@@ -101,6 +95,17 @@ func (s *Service) overlayLiveStatus(ctx context.Context, order *Order) {
 	// "fixed" by splitting the trio's assignment across the two functions.
 	source := StatusSourceLive
 	order.StatusSource = &source
+}
+
+// warnEnrichmentSwallowed logs the point at which overlayLiveStatus gives up and
+// returns our own record untouched. It exists only to keep the three swallow
+// sites' log calls identical in shape; the message argument still names which
+// of the three fired, and err.Error() carries the field name on the two parse
+// failures, so nothing about which check failed is lost.
+func (s *Service) warnEnrichmentSwallowed(clientOrderID, message string, err error) {
+	s.logger.Warn(message,
+		slog.String("client_order_id", clientOrderID),
+		slog.String("error", err.Error()))
 }
 
 // liveTransactTime prefers the order's own creation time and falls back to the
