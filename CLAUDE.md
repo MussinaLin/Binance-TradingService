@@ -4,11 +4,15 @@ Guidance for working in this repository. Read this before changing code.
 
 ## What this service is
 
-An internal HTTP service wrapping Binance's wallet capital APIs: deposit history,
-crypto withdrawal, withdrawal history. **It moves real money.** Treat changes to
-the withdrawal path with corresponding care.
+An internal HTTP service wrapping Binance's wallet capital APIs (deposit history,
+crypto withdrawal, withdrawal history) and Binance's spot trading API (market
+order placement and lookup). **It moves real money.** Treat changes to the
+withdrawal path and the order placement path with corresponding care.
 
-Design spec: `docs/superpowers/specs/2026-08-12-binance-trading-service-design.md`
+Design specs: `docs/superpowers/specs/2026-08-12-binance-trading-service-design.md`
+(wallet capital) and
+`docs/superpowers/specs/2026-08-25-binance-spot-market-order-design.md` (spot
+market order)
 
 ## Non-negotiable rules
 
@@ -22,6 +26,17 @@ retry logic.**
 
 Recovery from an unknown outcome is a *query*, not a retry: look the withdrawal up
 by its `withdrawOrderId`.
+
+### 1b. `POST /api/v3/order` is never retried
+
+Same rule as the withdrawal endpoint, and for a sharper reason. `newClientOrderId`
+looks like an idempotency key but is not one: Binance rejects a reused id only
+while the previous order is still open, and a market order is never still open.
+So a retry after a timeout places a **second order**. The `noRetry` flag in
+`internal/binance/spot_order.go` enforces this and
+`TestNewOrderIsNeverRetried` asserts it.
+
+Recovery from an unknown outcome is a *query*: `GET /v1/orders/{client_order_id}`.
 
 ### 2. Money is never a `float64`
 
@@ -37,32 +52,51 @@ pins a pgx v5 alpha.
 ### 3. `pending` means "outcome unknown" — preserve it
 
 `internal/wallet/service_withdraw.go` deliberately leaves a row in `pending` when
-the Binance call fails with a network error or 5xx. That is not an oversight or an
-unfinished branch. It is the durable record that we do not know whether the
-withdrawal happened.
+the Binance call fails with a network error or 5xx. `internal/trade/service_place.go`
+does the same for order placement. That is not an oversight or an unfinished
+branch. It is the durable record that we do not know whether the withdrawal or
+order happened.
 
 Only mark a row `failed` when Binance *answered and declined*.
 
 ### 4. An unrecognised Binance status code must never fail a request
 
-Binance does not document every withdrawal status code. `internal/wallet/status.go`
-maps unknown codes to `unknown` while preserving the raw integer. Keep the
-fallback.
+Binance does not document every withdrawal status code, nor every order status
+code. `internal/wallet/status.go` and `internal/trade/status.go` both map unknown
+codes to `unknown` while preserving the raw value. Keep the fallback.
 
 ### 5. Layering
 
 A handler never touches `internal/binance` or `internal/store` directly. Everything
-goes through `internal/wallet`.
+goes through `internal/wallet` or `internal/trade`.
 
-`internal/wallet/ports.go` declares the interfaces the domain consumes. The
-compile-time assertions in `internal/wallet/ports_assert_test.go` catch drift.
+`internal/wallet/ports.go` and `internal/trade/ports.go` each declare the
+interfaces their domain consumes. The compile-time assertions in
+`internal/wallet/ports_assert_test.go` and `internal/trade/ports_assert_test.go`
+catch drift.
+
+`internal/trade` is a sibling of `internal/wallet`, not a dependent of it: neither
+package imports the other. The trading domain is symbol/side/type/quantity, the
+wallet domain is coin/network/address, and they share no types. The error
+sentinels both packages report through (`ErrInvalidRequest`,
+`ErrDuplicateClientOrderID`, `ErrNotFound`) live in `internal/domainerr`, so
+`internal/httpapi` maps failures from either domain with one `errors.Is` chain
+without either domain importing the other.
 
 ### 6. Live tests must never move real funds
 
-Binance's spot testnet does not serve `/sapi/*`, so there is no sandbox. The live
-withdraw test works by sending a request Binance is *guaranteed* to reject and
-asserting which error comes back. Never change it into a request that could
-succeed.
+Binance's spot testnet does not serve `/sapi/*`, so there is no sandbox for the
+capital endpoints. The live withdraw test (`make test-live`) works by sending a
+request Binance is *guaranteed* to reject and asserting which error comes back.
+Never change it into a request that could succeed.
+
+Spot trading is different: it does have a sandbox, and the testnet tests
+(`internal/binance/testnet_test.go`, `make test-testnet`) place real orders there
+against virtual funds that cannot be transferred in or out. That is not an
+exception to this rule — testnet funds are not real funds — but keep the two
+suites separate: `BINANCE_TESTNET_API_KEY`/`BINANCE_TESTNET_API_SECRET` are
+distinct from the production `BINANCE_API_KEY`/`BINANCE_API_SECRET`, and the
+testnet tests assert the base URL contains `testnet` before sending anything.
 
 ### 7. Every new feature ships with tests
 
@@ -110,6 +144,17 @@ Existing files should not need editing.
 5. Extend `fakeWalletService` in `internal/httpapi/withdraw_handler_test.go` and
    add handler tests.
 
+## Adding a spot trading endpoint
+
+1. Add `internal/binance/spot_<name>.go` plus its `httptest` test. Set
+   `noRetry: true` for anything not safe to repeat.
+2. Add the method to `trade.SpotClient` in `internal/trade/ports.go`.
+3. Extend `fakeSpotClient` in `internal/trade/fakes_test.go`.
+4. Add the domain method in `internal/trade/` with fake-based tests.
+5. Add the method to `httpapi.TradeService` in `internal/httpapi/router.go`.
+6. Register the route in `registerV1Routes`.
+7. Extend `fakeTradeService` in `internal/httpapi/order_handler_test.go`.
+
 ### Conventions any new route must follow
 
 - Times: RFC3339 UTC, in and out
@@ -126,6 +171,7 @@ Existing files should not need editing.
 ```bash
 make test               # unit tests; the default gate
 make test-integration   # needs TEST_DATABASE_URL
+make test-testnet       # ⚠️ real orders on Binance's spot testnet (virtual funds)
 make test-live          # ⚠️ real Binance API
 make lint
 make build
@@ -147,3 +193,11 @@ make db-apply           # apply db/schema.sql
 | `limit` defaults to 100 while Binance allows 1000 | A caller that forgets to paginate should not pull a thousand records. |
 | `network` is required although Binance treats it as optional | Letting Binance pick a default chain can send funds down the wrong network. |
 | A withdrawal's coin/network/amount/address never appear in the application log | They are audited in `withdrawals.request_payload` in the database instead, so the log never becomes a second copy of a money-moving request. See `loggingMiddleware` in `internal/httpapi/middleware.go`. |
+| An order's `status` is `null` while `submit_state` is `pending` | The outcome is unknown and the response says so rather than inventing a status. `status`, `status_raw`, and `status_source` are null together. |
+| `orders.order_status` is never updated after placement | It is a snapshot taken at submission, labelled as such by `status_source`. A market order is terminal at submission; live status comes from a query. |
+| `db/schema.sql` allows `order_type = 'LIMIT'` but the API returns 400 for it | The column, the domain type, and the validation branch all exist so limit orders need no schema change. The domain is the gate; the schema is a wide safety net. This file has no migrations, so a `CHECK` on `order_type` would make every new type a manual step. |
+| `GET /v1/orders` never calls Binance while `GET /v1/orders/{id}` always does | N records would mean N Binance calls. The single-record read is the reconciliation path, so it is worth one call. |
+| There is no exchange-view order resource, unlike withdrawals | `GET /api/v3/order` requires `symbol`, so Binance cannot answer "what did this service place today". Orders placed outside this service are not visible — a stated limitation. |
+| An order's symbol, side, and quantity DO appear in the application log | Unlike a withdrawal address, they are not a secret, and they are what makes a trading incident diagnosable. `internal/trade` emits them as structured fields; `loggingMiddleware` still logs no request bodies, so the withdrawal path is unchanged. |
+| `TRADE_SYMBOL_ALLOWLIST` has no default and the service will not start without it | A market order fills immediately and cannot be recalled. A missing allowlist must not silently mean "any pair". |
+| `internal/binance/client.go` returns a bare (non-`*APIError`) error when Binance answers 2xx with an undecodable body | `recordSubmitFailure` treats "not an `APIError`" as an unknown outcome and leaves the row `pending` (rule 3) — correct, because the order may well have been placed. If this were ever wrapped in an `APIError` instead, `Classify`'s `default` case would make it `ErrKindRejected` and a possibly-placed order would be wrongly marked `failed`. Do not "fix" `client.go` to always return an `*APIError`. |
