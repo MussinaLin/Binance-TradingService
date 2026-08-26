@@ -110,7 +110,7 @@ func TestPlaceOrderSendsQuantityWhenGiven(t *testing.T) {
 	assert.Empty(t, sent.QuoteOrderQty)
 }
 
-func TestPlaceOrderNormalisesSymbolAndSide(t *testing.T) {
+func TestPlaceOrderNormalisesSymbol(t *testing.T) {
 	client := &fakeSpotClient{newOrderResp: filledResponse()}
 	svc := testService(client, newFakeOrderRepo())
 
@@ -167,6 +167,29 @@ func TestPlaceOrderMarksFailedWhenBinanceDeclines(t *testing.T) {
 	assert.Equal(t, -2010, apiErr.Code)
 }
 
+func TestPlaceOrderReturnsBinanceErrorEvenWhenMarkFailedFails(t *testing.T) {
+	client := &fakeSpotClient{newOrderErr: &binance.APIError{
+		HTTPStatus: http.StatusBadRequest,
+		Code:       -2010,
+		Msg:        "Account has insufficient balance for requested action.",
+		Kind:       binance.ErrKindRejected,
+	}}
+	repo := newFakeOrderRepo()
+	repo.markFailedErr = errors.New("connection reset")
+	svc := testService(client, repo)
+
+	_, err := svc.PlaceOrder(context.Background(), marketOrder())
+	require.Error(t, err)
+
+	// MarkFailed's own error is swallowed and logged (see recordSubmitFailure),
+	// not returned: the caller already has the real reason the order was
+	// declined, and that reason must survive even though the bookkeeping update
+	// for the decline itself failed.
+	var apiErr *binance.APIError
+	require.ErrorAs(t, err, &apiErr)
+	assert.Equal(t, -2010, apiErr.Code)
+}
+
 func TestPlaceOrderMarksFailedOnAuthFailure(t *testing.T) {
 	client := &fakeSpotClient{newOrderErr: &binance.APIError{
 		HTTPStatus: http.StatusUnauthorized, Code: -2015, Kind: binance.ErrKindAuth,
@@ -179,6 +202,23 @@ func TestPlaceOrderMarksFailedOnAuthFailure(t *testing.T) {
 
 	// An auth failure means Binance answered and declined before executing
 	// anything, so the row is not left in doubt.
+	assert.Equal(t, "failed", repo.state("generated-id"))
+}
+
+func TestPlaceOrderMarksFailedOnRateLimit(t *testing.T) {
+	client := &fakeSpotClient{newOrderErr: &binance.APIError{
+		HTTPStatus: http.StatusTooManyRequests, Code: -1003, Kind: binance.ErrKindRateLimit,
+	}}
+	repo := newFakeOrderRepo()
+	svc := testService(client, repo)
+
+	_, err := svc.PlaceOrder(context.Background(), marketOrder())
+	require.Error(t, err)
+
+	// A rate limit means Binance answered and declined without executing the
+	// request, so -- like rejection and auth failure -- the row is not left in
+	// doubt. ErrKindRateLimit shares recordSubmitFailure's case with Rejected and
+	// Auth; this pins that it is actually reached, not merely listed.
 	assert.Equal(t, "failed", repo.state("generated-id"))
 }
 
@@ -217,6 +257,27 @@ func TestPlaceOrderLeavesRowPendingOnServerError(t *testing.T) {
 	assert.Equal(t, "pending", repo.state("generated-id"))
 }
 
+func TestPlaceOrderLeavesRowPendingOnUnrecognisedSubmitError(t *testing.T) {
+	client := &fakeSpotClient{newOrderErr: errors.New("unexpected")}
+	repo := newFakeOrderRepo()
+	svc := testService(client, repo)
+
+	_, err := svc.PlaceOrder(context.Background(), marketOrder())
+	require.Error(t, err)
+
+	// A submit error that is not a *binance.APIError is the real shape of a 2xx
+	// response with an undecodable body: internal/binance/client.go returns a
+	// bare error in that case, not an APIError. The order may well have been
+	// placed, so the outcome is unknown and the row must stay pending, exactly
+	// like the network/server-error branches.
+	assert.Equal(t, "pending", repo.state("generated-id"))
+
+	var submitFailure *SubmitFailure
+	require.ErrorAs(t, err, &submitFailure)
+	assert.Equal(t, "generated-id", submitFailure.ClientOrderID)
+	assert.Nil(t, submitFailure.BinanceOrderID)
+}
+
 func TestPlaceOrderReportsOrderIDWhenBookkeepingFails(t *testing.T) {
 	client := &fakeSpotClient{newOrderResp: filledResponse()}
 	repo := newFakeOrderRepo()
@@ -236,6 +297,35 @@ func TestPlaceOrderReportsOrderIDWhenBookkeepingFails(t *testing.T) {
 	assert.Equal(t, "generated-id", submitFailure.ClientOrderID)
 	assert.Contains(t, err.Error(), "28")
 	assert.Contains(t, err.Error(), "reconcil")
+	// Rule 4: this path must never read as though the order did not happen.
+	// Without this assertion the message could be inverted and every test would
+	// still pass.
+	assert.Contains(t, err.Error(), "was placed on binance")
+}
+
+func TestPlaceOrderReportsOrderIDWhenSnapshotParsingFails(t *testing.T) {
+	resp := filledResponse()
+	resp.ExecutedQty = "not-a-number"
+	client := &fakeSpotClient{newOrderResp: resp}
+	repo := newFakeOrderRepo()
+	svc := testService(client, repo)
+
+	_, err := svc.PlaceOrder(context.Background(), marketOrder())
+	require.Error(t, err)
+
+	var submitFailure *SubmitFailure
+	require.ErrorAs(t, err, &submitFailure)
+	// Binance DID accept the order (id 28); only parsing its own figures back
+	// failed. The id must survive so the order can be reconciled, and the
+	// message must not read as though placement itself failed.
+	require.NotNil(t, submitFailure.BinanceOrderID)
+	assert.Equal(t, int64(28), *submitFailure.BinanceOrderID)
+	assert.Contains(t, err.Error(), "was placed on binance")
+
+	// Binance answered and accepted -- MarkSubmitted was simply never reached
+	// because the response could not be parsed first -- so the row must be left
+	// exactly where Create put it, not marked failed.
+	assert.Equal(t, "pending", repo.state("generated-id"))
 }
 
 func TestPlaceOrderSurvivesCallerCancellationAfterBinanceAnswers(t *testing.T) {

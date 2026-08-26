@@ -67,9 +67,11 @@ func NewService(client SpotClient, repo OrderRepository, allowedSymbols []string
 	return s
 }
 
-// newClientOrderID returns a dash-free UUID. Dashes are stripped so the value
-// passes this package's own client order id validation and is safe inside any
-// comma- or dash-sensitive Binance parameter.
+// newClientOrderID returns a dash-free UUID. Dashes are stripped for safety
+// inside Binance parameters that may be comma- or delimiter-sensitive -- not
+// because this package's own validation requires it: isSafeClientOrderID
+// explicitly permits hyphens, and a standard 36-character UUID is well under
+// maxClientOrderIDLen, so either would pass unmodified.
 func newClientOrderID() string {
 	return strings.ReplaceAll(uuid.NewString(), "-", "")
 }

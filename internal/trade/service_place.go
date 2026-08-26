@@ -40,10 +40,11 @@ func (s *Service) PlaceOrder(ctx context.Context, in PlaceOrder) (Order, error) 
 		return Order{}, err
 	}
 
-	// Binance expects upper-case symbols and sides.
+	// Binance expects an upper-case symbol. Side and Type need no equivalent
+	// normalisation here: validatePlaceOrder has already matched them, unmodified,
+	// against the exact (already upper-case) SideBuy/SideSell/OrderTypeMarket
+	// constants, so anything that reached this point is already in the right case.
 	in.Symbol = strings.ToUpper(strings.TrimSpace(in.Symbol))
-	in.Side = Side(strings.ToUpper(strings.TrimSpace(string(in.Side))))
-	in.Type = OrderType(strings.ToUpper(strings.TrimSpace(string(in.Type))))
 
 	clientOrderID := in.ClientOrderID
 	if clientOrderID == "" {
@@ -109,12 +110,12 @@ func (s *Service) PlaceOrder(ctx context.Context, in PlaceOrder) (Order, error) 
 		// Binance accepted the order; we cannot parse its own figures back. The
 		// order exists, so this must be reported as such, never as a failure to
 		// place it.
-		return Order{}, reconciliationFailure(clientOrderID, resp.OrderID, "its response could not be parsed", err)
+		return Order{}, reconciliationFailure(clientOrderID, resp, causeParse, err)
 	}
 
 	rawResponse, err := json.Marshal(resp)
 	if err != nil {
-		return Order{}, reconciliationFailure(clientOrderID, resp.OrderID, "encoding its response failed", err)
+		return Order{}, reconciliationFailure(clientOrderID, resp, causeEncode, err)
 	}
 
 	// From here on Binance has already answered, so this write must not be at the
@@ -134,7 +135,7 @@ func (s *Service) PlaceOrder(ctx context.Context, in PlaceOrder) (Order, error) 
 		// The order IS placed; only our bookkeeping failed. Report the error so
 		// the caller knows the record may be stale, but never imply the order did
 		// not happen.
-		return Order{}, reconciliationFailure(clientOrderID, resp.OrderID, "recording it failed", err)
+		return Order{}, reconciliationFailure(clientOrderID, resp, causeRecord, err)
 	}
 
 	s.logger.Info("order placed",
@@ -153,17 +154,27 @@ func (s *Service) PlaceOrder(ctx context.Context, in PlaceOrder) (Order, error) 
 	return order, nil
 }
 
-// reconciliationFailure builds the SubmitFailure for every path past the point
-// where Binance has already accepted the order: the order exists, so the
-// message must say so and must carry the Binance order id, never read as though
-// placement itself failed. cause names what went wrong afterward (parsing the
-// response, encoding it, or recording it).
-func reconciliationFailure(clientOrderID string, binanceOrderID int64, cause string, err error) *SubmitFailure {
+// The only permitted causes. reconciliationFailure's message asserts the order
+// WAS placed, so a cause that reads as a placement failure would contradict it.
+const (
+	causeParse  = "its response could not be parsed"
+	causeEncode = "encoding its response failed"
+	causeRecord = "recording it failed"
+)
+
+// reconciliationFailure builds the error for a path where Binance HAS accepted
+// the order and something afterwards failed. Taking the response rather than a
+// bare id is deliberate: the signature demands the thing that proves Binance
+// answered, so this cannot be called from a pre-answer path by mistake. The
+// message must say the order was placed and must carry the Binance order id,
+// never read as though placement itself failed.
+func reconciliationFailure(clientOrderID string, resp binance.NewOrderResponse, cause string, err error) *SubmitFailure {
+	orderID := resp.OrderID
 	return &SubmitFailure{
 		ClientOrderID:  clientOrderID,
-		BinanceOrderID: &binanceOrderID,
+		BinanceOrderID: &orderID,
 		Err: fmt.Errorf("order was placed on binance as %d but %s, "+
-			"client order id %s needs reconciliation: %w", binanceOrderID, cause, clientOrderID, err),
+			"client order id %s needs reconciliation: %w", orderID, cause, clientOrderID, err),
 	}
 }
 
@@ -206,6 +217,17 @@ func (s *Service) recordSubmitFailure(ctx context.Context, clientOrderID string,
 		// Deliberately leave the row pending: we do not know whether the order
 		// was placed. Do not "tidy up" this branch.
 		s.logger.Warn("order outcome unknown; row left pending for reconciliation",
+			slog.String("client_order_id", clientOrderID),
+			slog.String("kind", apiErr.Kind.String()),
+			slog.Int("http_status", apiErr.HTTPStatus))
+	default:
+		// A future ErrKind that reaches here is, by construction, one this
+		// function has not been taught about. Leaving the row untouched (pending)
+		// is the safe default -- same as the network/server case -- but silence
+		// is not: this function elsewhere insists a stuck-pending row must always
+		// be diagnosable, so an unrecognised kind must log just as loudly as an
+		// unrecognised error shape does above.
+		s.logger.Warn("order submission failed with an unrecognised binance error kind; row left pending",
 			slog.String("client_order_id", clientOrderID),
 			slog.String("kind", apiErr.Kind.String()),
 			slog.Int("http_status", apiErr.HTTPStatus))
@@ -275,8 +297,14 @@ func snapshotFromResponse(resp binance.NewOrderResponse) (executionSnapshot, err
 	return executionSnapshot{
 		executedQty:        executedQty,
 		cumulativeQuoteQty: cumulativeQuoteQty,
-		transactTime:       time.UnixMilli(resp.TransactTime).UTC(),
-		fills:              fills,
+		// Unlike the amounts above, this has no absent-value guard: a zero or
+		// missing resp.TransactTime parses to the Unix epoch rather than being
+		// caught. Considered and accepted rather than fixed, because there is
+		// nowhere for "absent" to go downstream -- MarkOrderSubmittedParams.
+		// TransactTime is a non-pointer time.Time -- and Binance always sends a
+		// real transactTime on a genuine order-placement response.
+		transactTime: time.UnixMilli(resp.TransactTime).UTC(),
+		fills:        fills,
 	}, nil
 }
 
