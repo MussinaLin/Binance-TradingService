@@ -109,22 +109,12 @@ func (s *Service) PlaceOrder(ctx context.Context, in PlaceOrder) (Order, error) 
 		// Binance accepted the order; we cannot parse its own figures back. The
 		// order exists, so this must be reported as such, never as a failure to
 		// place it.
-		return Order{}, &SubmitFailure{
-			ClientOrderID:  clientOrderID,
-			BinanceOrderID: &resp.OrderID,
-			Err: fmt.Errorf("order was placed on binance as %d but its response could not be parsed, "+
-				"client order id %s needs reconciliation: %w", resp.OrderID, clientOrderID, err),
-		}
+		return Order{}, reconciliationFailure(clientOrderID, resp.OrderID, "its response could not be parsed", err)
 	}
 
 	rawResponse, err := json.Marshal(resp)
 	if err != nil {
-		return Order{}, &SubmitFailure{
-			ClientOrderID:  clientOrderID,
-			BinanceOrderID: &resp.OrderID,
-			Err: fmt.Errorf("order was placed on binance as %d but encoding its response failed, "+
-				"client order id %s needs reconciliation: %w", resp.OrderID, clientOrderID, err),
-		}
+		return Order{}, reconciliationFailure(clientOrderID, resp.OrderID, "encoding its response failed", err)
 	}
 
 	// From here on Binance has already answered, so this write must not be at the
@@ -144,13 +134,7 @@ func (s *Service) PlaceOrder(ctx context.Context, in PlaceOrder) (Order, error) 
 		// The order IS placed; only our bookkeeping failed. Report the error so
 		// the caller knows the record may be stale, but never imply the order did
 		// not happen.
-		return Order{}, &SubmitFailure{
-			ClientOrderID:  clientOrderID,
-			BinanceOrderID: &resp.OrderID,
-			Err: fmt.Errorf(
-				"order was placed on binance as %d but recording it failed, "+
-					"client order id %s needs reconciliation: %w", resp.OrderID, clientOrderID, err),
-		}
+		return Order{}, reconciliationFailure(clientOrderID, resp.OrderID, "recording it failed", err)
 	}
 
 	s.logger.Info("order placed",
@@ -167,6 +151,20 @@ func (s *Service) PlaceOrder(ctx context.Context, in PlaceOrder) (Order, error) 
 	order.Fills = snapshot.fills
 
 	return order, nil
+}
+
+// reconciliationFailure builds the SubmitFailure for every path past the point
+// where Binance has already accepted the order: the order exists, so the
+// message must say so and must carry the Binance order id, never read as though
+// placement itself failed. cause names what went wrong afterward (parsing the
+// response, encoding it, or recording it).
+func reconciliationFailure(clientOrderID string, binanceOrderID int64, cause string, err error) *SubmitFailure {
+	return &SubmitFailure{
+		ClientOrderID:  clientOrderID,
+		BinanceOrderID: &binanceOrderID,
+		Err: fmt.Errorf("order was placed on binance as %d but %s, "+
+			"client order id %s needs reconciliation: %w", binanceOrderID, cause, clientOrderID, err),
+	}
 }
 
 // recordSubmitFailure decides what a failed Binance call means for the row.
