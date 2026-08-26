@@ -1793,7 +1793,7 @@ func TestAveragePrice(t *testing.T) {
 	avg := order.AveragePrice()
 	if assert.NotNil(t, avg) {
 		// 99.98 / 0.00231, to the fixed scale AveragePrice documents.
-		assert.Equal(t, "43281.38528138528139", avg.String())
+		assert.Equal(t, "43281.385281385281385281", avg.String())
 	}
 
 	// No execution means no average price -- not zero, which would read as a
@@ -4259,7 +4259,7 @@ func TestToOrderResponseRendersDecimalStringsAndDerivedAverage(t *testing.T) {
 	assert.Equal(t, "snapshot", *resp.StatusSource)
 
 	require.NotNil(t, resp.AveragePrice)
-	assert.Equal(t, "43281.38528138528139", *resp.AveragePrice)
+	assert.Equal(t, "43281.385281385281385281", *resp.AveragePrice)
 
 	require.NotNil(t, resp.TransactTime)
 	assert.Equal(t, "2026-08-25T04:15:22Z", *resp.TransactTime)
