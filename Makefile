@@ -1,4 +1,4 @@
-.PHONY: test test-live test-integration test-all lint build run sqlc db-apply
+.PHONY: test test-live test-integration test-testnet test-all lint build run sqlc db-apply
 
 test:
 	go test ./...
@@ -9,7 +9,10 @@ test-live:
 test-integration:
 	go test -tags=integration -count=1 ./internal/store/...
 
-test-all: test test-integration test-live
+test-testnet:
+	go test -tags=testnet -count=1 -v ./internal/binance/...
+
+test-all: test test-integration test-testnet test-live
 
 lint:
 	go vet ./...
