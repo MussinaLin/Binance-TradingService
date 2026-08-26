@@ -19,6 +19,7 @@ import (
 	"github.com/infquant/binance-trading-service/internal/httpapi"
 	"github.com/infquant/binance-trading-service/internal/store"
 	"github.com/infquant/binance-trading-service/internal/store/postgres"
+	"github.com/infquant/binance-trading-service/internal/trade"
 	"github.com/infquant/binance-trading-service/internal/wallet"
 )
 
@@ -103,8 +104,15 @@ func run() error {
 	repo := store.NewWithdrawRepository(pool)
 	svc := wallet.NewService(binanceClient, repo, wallet.WithLogger(logger))
 
+	orderRepo := store.NewOrderRepository(pool)
+	// The allowlist is mandatory configuration, so it is passed positionally
+	// rather than as an option: there is no valid way to build this service
+	// without one.
+	tradeSvc := trade.NewService(binanceClient, orderRepo, cfg.TradeSymbolAllowlist,
+		trade.WithLogger(logger))
+
 	gin.SetMode(gin.ReleaseMode)
-	router := httpapi.NewRouter(svc, pool, logger)
+	router := httpapi.NewRouter(svc, tradeSvc, pool, logger)
 
 	server := &http.Server{
 		Addr:              cfg.ListenAddr(),
