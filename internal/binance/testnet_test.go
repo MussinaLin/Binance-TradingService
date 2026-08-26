@@ -35,6 +35,13 @@ import (
 // number no matter what price the testnet is simulating.
 const testnetQuoteOrderQty = "200"
 
+// testnetSellQuoteOrderQty is deliberately smaller than testnetQuoteOrderQty.
+// A BUY spending X quote receives slightly less than X worth of base once the
+// commission is taken, so selling back the full X can fail with -2010 on an
+// otherwise clean run. Selling less than was bought keeps the test independent
+// of the fee schedule.
+const testnetSellQuoteOrderQty = "100"
+
 const testnetSymbol = "BTCUSDT"
 
 func testnetClient(t *testing.T) *Client {
@@ -98,7 +105,9 @@ func TestTestnetMarketBuyAndQueryBack(t *testing.T) {
 	assert.NotZero(t, resp.TransactTime)
 
 	// A market order is terminal at submission, so it must come back filled and
-	// with execution figures already populated.
+	// with execution figures already populated. A momentarily thin simulated book
+	// could theoretically leave it PARTIALLY_FILLED; if that ever happens, check
+	// the book depth rather than suspecting our client.
 	assert.Equal(t, "FILLED", resp.Status)
 	assert.NotEmpty(t, resp.ExecutedQty)
 	assert.NotEmpty(t, resp.CummulativeQuoteQty)
@@ -112,7 +121,9 @@ func TestTestnetMarketBuyAndQueryBack(t *testing.T) {
 	assert.NotZero(t, resp.Fills[0].TradeID)
 
 	// The recovery path: look the order up by our own client order id, which is
-	// what resolves a placement whose response we never received.
+	// what resolves a placement whose response we never received. If this query
+	// ever proves flaky, query-path lag right after placement is the first thing
+	// to check, before suspecting the client.
 	queried, err := c.QueryOrder(ctx, QueryOrderRequest{
 		Symbol:            testnetSymbol,
 		OrigClientOrderID: clientOrderID,
@@ -131,14 +142,25 @@ func TestTestnetQueryOrderByOrderID(t *testing.T) {
 	ctx, cancel := testnetContext(t)
 	defer cancel()
 
-	clientOrderID := strings.ReplaceAll(uuid.NewString(), "-", "")
+	// This test funds itself deliberately so it can run independently, under
+	// -run, or under -shuffle without depending on another test having run first.
+	buyClientOrderID := strings.ReplaceAll(uuid.NewString(), "-", "")
+	_, err := c.NewOrder(ctx, NewOrderRequest{
+		Symbol:           testnetSymbol,
+		Side:             "BUY",
+		Type:             "MARKET",
+		QuoteOrderQty:    testnetQuoteOrderQty,
+		NewClientOrderID: buyClientOrderID,
+	})
+	require.NoError(t, err, "funding buy order failed")
 
+	sellClientOrderID := strings.ReplaceAll(uuid.NewString(), "-", "")
 	resp, err := c.NewOrder(ctx, NewOrderRequest{
 		Symbol:           testnetSymbol,
 		Side:             "SELL",
 		Type:             "MARKET",
-		QuoteOrderQty:    testnetQuoteOrderQty,
-		NewClientOrderID: clientOrderID,
+		QuoteOrderQty:    testnetSellQuoteOrderQty,
+		NewClientOrderID: sellClientOrderID,
 	})
 	require.NoError(t, err)
 
