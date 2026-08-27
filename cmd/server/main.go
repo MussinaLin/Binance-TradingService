@@ -86,9 +86,13 @@ func run() error {
 	binanceClient := binance.New(cfg.BinanceBaseURL, cfg.BinanceAPIKey, cfg.BinanceAPISecret,
 		binance.WithHTTPClient(&http.Client{Timeout: cfg.BinanceTimeout}),
 		binance.WithRecvWindow(cfg.BinanceRecvWindowMS),
+		// Traces every Binance request and its outcome, retries included. See the
+		// logging note on binance.Client.do for what is deliberately withheld.
+		binance.WithLogger(logger),
 	)
 
 	if cfg.BinanceTimeSync {
+		logger.Info("syncing binance server time")
 		if err := binanceClient.SyncTime(startupCtx); err != nil {
 			// Not fatal: requests may still succeed if the local clock is close
 			// enough. Failing to start over this would be worse than the -1021

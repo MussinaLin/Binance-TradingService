@@ -1,8 +1,10 @@
 package trade
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"log/slog"
 	"testing"
 	"time"
 
@@ -361,4 +363,48 @@ func TestListOrdersPropagatesRepositoryError(t *testing.T) {
 
 	_, err := svc.ListOrders(context.Background(), OrderQuery{})
 	assert.Error(t, err)
+}
+
+// Every Binance call is traced before it is sent and after it returns. The
+// QueryOrder call is the reconciliation path, so a missing trace here is a
+// missing trace on the one read that resolves an unknown outcome.
+func TestGetOrderLogsTheLiveQueryAndItsOutcome(t *testing.T) {
+	var buf bytes.Buffer
+	logger := slog.New(slog.NewTextHandler(&buf, &slog.HandlerOptions{Level: slog.LevelDebug}))
+
+	client := &fakeSpotClient{queryOrderResp: binance.OrderStatusRecord{
+		Symbol: "BTCUSDT", OrderID: 28, ClientOrderID: "cid-1", Status: "FILLED",
+		ExecutedQty: "0.00231", CummulativeQuoteQty: "99.98",
+	}}
+	repo := newFakeOrderRepo()
+	repo.seed(submittedRecord("cid-1"))
+	svc := NewService(client, repo, []string{"BTCUSDT"}, WithLogger(logger))
+
+	_, err := svc.GetOrder(context.Background(), "cid-1")
+	require.NoError(t, err)
+
+	logged := buf.String()
+	assert.Contains(t, logged, "querying binance for live order status", "the call must be logged before it is sent")
+	assert.Contains(t, logged, "applied live order status", "the outcome must be logged after it returns")
+	assert.Contains(t, logged, "cid-1")
+	assert.Contains(t, logged, "BTCUSDT")
+	assert.Contains(t, logged, "order_status=FILLED")
+}
+
+func TestGetOrderLogsASwallowedLiveQueryFailure(t *testing.T) {
+	var buf bytes.Buffer
+	logger := slog.New(slog.NewTextHandler(&buf, &slog.HandlerOptions{Level: slog.LevelDebug}))
+
+	client := &fakeSpotClient{queryOrderErr: &binance.APIError{Kind: binance.ErrKindServer, HTTPStatus: 503}}
+	repo := newFakeOrderRepo()
+	repo.seed(submittedRecord("cid-1"))
+	svc := NewService(client, repo, []string{"BTCUSDT"}, WithLogger(logger))
+
+	_, err := svc.GetOrder(context.Background(), "cid-1")
+	require.NoError(t, err, "an enrichment failure must not fail the read")
+
+	logged := buf.String()
+	assert.Contains(t, logged, "querying binance for live order status")
+	assert.Contains(t, logged, "live order status unavailable")
+	assert.NotContains(t, logged, "applied live order status")
 }

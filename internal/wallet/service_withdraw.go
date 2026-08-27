@@ -71,6 +71,20 @@ func (s *Service) SubmitWithdrawal(ctx context.Context, in SubmitWithdrawal) (Wi
 		return Withdrawal{}, fmt.Errorf("record withdrawal submission: %w", err)
 	}
 
+	// The full parameter set is logged, address included. That is a deliberate
+	// project decision: a withdrawal that goes wrong is diagnosed from the log
+	// first, and withholding the destination made the log useless for exactly
+	// the incident it exists to serve. The audit copy in
+	// withdrawals.request_payload remains the record of what was sent; this is
+	// the operational trace of when it was sent.
+	s.logger.Info("submitting withdrawal to binance",
+		slog.String("client_order_id", clientOrderID),
+		slog.String("coin", in.Coin),
+		slog.String("network", in.Network),
+		slog.String("address", in.Address),
+		slog.String("address_tag", in.AddressTag),
+		slog.String("amount", amountStr))
+
 	// Exactly one attempt. WithdrawApply is marked noRetry inside the client.
 	resp, submitErr := s.client.WithdrawApply(ctx, binance.WithdrawRequest{
 		Coin:               in.Coin,
@@ -87,6 +101,12 @@ func (s *Service) SubmitWithdrawal(ctx context.Context, in SubmitWithdrawal) (Wi
 		s.recordSubmitFailure(ctx, clientOrderID, submitErr)
 		return Withdrawal{}, &SubmitFailure{ClientOrderID: clientOrderID, Err: submitErr}
 	}
+
+	s.logger.Info("binance accepted withdrawal",
+		slog.String("client_order_id", clientOrderID),
+		slog.String("binance_withdraw_id", resp.ID),
+		slog.String("coin", in.Coin),
+		slog.String("amount", amountStr))
 
 	// From here on Binance has already answered, so this write must not be at the
 	// mercy of a caller who has already given up: a client-side timeout must not
@@ -121,7 +141,13 @@ func (s *Service) SubmitWithdrawal(ctx context.Context, in SubmitWithdrawal) (Wi
 func (s *Service) recordSubmitFailure(ctx context.Context, clientOrderID string, submitErr error) {
 	var apiErr *binance.APIError
 	if !errors.As(submitErr, &apiErr) {
-		return // unknown shape; treat as unknown outcome
+		// Unknown shape; treated as an unknown outcome, so the row stays
+		// pending. Logged for the same reason as the network/5xx branch below:
+		// a row left pending must never be left unexplained.
+		s.logger.Warn("withdrawal failed with an unrecognised error; row left pending",
+			slog.String("client_order_id", clientOrderID),
+			slog.String("error", submitErr.Error()))
+		return
 	}
 
 	switch apiErr.Kind {
@@ -141,6 +167,14 @@ func (s *Service) recordSubmitFailure(ctx context.Context, clientOrderID string,
 		}
 	case binance.ErrKindNetwork, binance.ErrKindServer:
 		// Deliberately leave the row pending. Do not "tidy up" this branch.
+		//
+		// This is the branch where we do not know whether the money moved, so it
+		// is the one that most needs to be traceable: it must never be silent.
+		s.logger.Warn("withdrawal outcome unknown; row left pending for reconciliation",
+			slog.String("client_order_id", clientOrderID),
+			slog.String("kind", apiErr.Kind.String()),
+			slog.Int("http_status", apiErr.HTTPStatus),
+			slog.Int("binance_code", apiErr.Code))
 	}
 }
 

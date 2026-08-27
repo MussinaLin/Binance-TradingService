@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"strings"
 	"time"
 
@@ -35,6 +36,12 @@ func (s *Service) ListDeposits(ctx context.Context, q DepositQuery) ([]Deposit, 
 	}
 
 	offset := q.Offset
+	s.logger.Info("querying binance deposit history",
+		slog.String("coin", q.Coin),
+		slog.String("tx_id", q.TxID),
+		slog.Int("offset", offset),
+		slog.Int("limit", limit))
+
 	records, err := s.client.DepositHistory(ctx, binance.DepositHistoryQuery{
 		Coin:          strings.ToUpper(strings.TrimSpace(q.Coin)),
 		TxID:          q.TxID,
@@ -46,8 +53,14 @@ func (s *Service) ListDeposits(ctx context.Context, q DepositQuery) ([]Deposit, 
 		IncludeSource: q.IncludeSource,
 	})
 	if err != nil {
+		s.logger.Warn("binance deposit history query failed",
+			slog.String("coin", q.Coin),
+			slog.String("error", err.Error()))
 		return nil, err
 	}
+	s.logger.Info("binance returned deposit history",
+		slog.String("coin", q.Coin),
+		slog.Int("records", len(records)))
 
 	out := make([]Deposit, 0, len(records))
 	for _, rec := range records {
@@ -90,6 +103,12 @@ func (s *Service) ListWithdrawals(ctx context.Context, q WithdrawalQuery) ([]Wit
 	}
 
 	offset := q.Offset
+	s.logger.Info("querying binance withdraw history",
+		slog.String("coin", q.Coin),
+		slog.String("client_order_id", q.ClientOrderID),
+		slog.Int("offset", offset),
+		slog.Int("limit", limit))
+
 	records, err := s.client.WithdrawHistory(ctx, binance.WithdrawHistoryQuery{
 		Coin:            strings.ToUpper(strings.TrimSpace(q.Coin)),
 		WithdrawOrderID: q.ClientOrderID,
@@ -100,8 +119,15 @@ func (s *Service) ListWithdrawals(ctx context.Context, q WithdrawalQuery) ([]Wit
 		EndTimeMS:       toUnixMillis(q.EndTime),
 	})
 	if err != nil {
+		s.logger.Warn("binance withdraw history query failed",
+			slog.String("coin", q.Coin),
+			slog.String("client_order_id", q.ClientOrderID),
+			slog.String("error", err.Error()))
 		return nil, err
 	}
+	s.logger.Info("binance returned withdraw history",
+		slog.String("coin", q.Coin),
+		slog.Int("records", len(records)))
 
 	return s.enrichFromLocalRecords(ctx, records)
 }
@@ -114,12 +140,21 @@ func (s *Service) GetWithdrawal(ctx context.Context, binanceID string) (Withdraw
 		return Withdrawal{}, invalid("id", "is required")
 	}
 
+	s.logger.Info("querying binance for one withdrawal",
+		slog.String("binance_withdraw_id", binanceID))
+
 	records, err := s.client.WithdrawHistory(ctx, binance.WithdrawHistoryQuery{
 		IDList: []string{binanceID},
 	})
 	if err != nil {
+		s.logger.Warn("binance single-withdrawal query failed",
+			slog.String("binance_withdraw_id", binanceID),
+			slog.String("error", err.Error()))
 		return Withdrawal{}, err
 	}
+	s.logger.Info("binance returned single-withdrawal query",
+		slog.String("binance_withdraw_id", binanceID),
+		slog.Int("records", len(records)))
 
 	// Do not trust the filter blindly: pick the record we actually asked for.
 	for _, rec := range records {
@@ -285,11 +320,27 @@ func (s *Service) mergeLiveStatus(ctx context.Context, withdrawals []Withdrawal)
 
 	live := map[string]binance.WithdrawRecord{}
 	// Binance caps idList at 45, so split larger pages across calls.
-	for _, batch := range chunk(ids, binance.MaxIDListSize) {
+	for i, batch := range chunk(ids, binance.MaxIDListSize) {
+		s.logger.Info("enriching withdrawals from binance",
+			slog.Int("batch", i+1),
+			slog.Int("ids_in_batch", len(batch)),
+			slog.Int("ids_total", len(ids)))
+
 		records, err := s.client.WithdrawHistory(ctx, binance.WithdrawHistoryQuery{IDList: batch})
 		if err != nil {
-			return // leave what we have; live status is simply unavailable
+			// Leave what we have; live status is simply unavailable. Enrichment
+			// is additive, so this must not fail the caller's read -- but it must
+			// not be silent either, or a response missing its live status looks
+			// like a bug with no trace of why.
+			s.logger.Warn("withdrawal enrichment failed; returning our own records only",
+				slog.Int("batch", i+1),
+				slog.Int("ids_in_batch", len(batch)),
+				slog.String("error", err.Error()))
+			return
 		}
+		s.logger.Info("binance returned enrichment batch",
+			slog.Int("batch", i+1),
+			slog.Int("records", len(records)))
 		for _, rec := range records {
 			live[rec.ID] = rec
 		}

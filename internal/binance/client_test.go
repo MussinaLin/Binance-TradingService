@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -22,12 +23,20 @@ func fixedClock(ms int64) func() time.Time {
 
 // newTestClient wires a Client against a test server with retry backoff removed
 // so retry tests do not sleep.
+// discardLogger keeps the request/response tracing in do out of test output.
+// The tracing itself is covered by TestDoLogsEveryAttemptAndOutcome, which
+// installs its own capturing handler.
+func discardLogger() *slog.Logger {
+	return slog.New(slog.NewTextHandler(io.Discard, nil))
+}
+
 func newTestClient(t *testing.T, srv *httptest.Server, opts ...Option) *Client {
 	t.Helper()
 	base := []Option{
 		WithHTTPClient(srv.Client()),
 		WithClock(fixedClock(1700000000000)),
 		WithBackoff(0),
+		WithLogger(discardLogger()),
 	}
 	return New(srv.URL, "test-key", "test-secret", append(base, opts...)...)
 }
@@ -367,7 +376,7 @@ func TestDoReturnsNetworkKindWhenTransportFails(t *testing.T) {
 	deadURL := srv.URL // do not shadow the net/url import
 	srv.Close()        // nothing is listening now
 
-	c := New(deadURL, "k", "s", WithBackoff(0), WithMaxRetries(1), WithClock(fixedClock(1)))
+	c := New(deadURL, "k", "s", WithBackoff(0), WithMaxRetries(1), WithClock(fixedClock(1)), WithLogger(discardLogger()))
 
 	err := c.do(context.Background(), request{method: http.MethodPost, path: "/x", noRetry: true}, &struct{}{})
 	require.Error(t, err)

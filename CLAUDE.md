@@ -98,6 +98,26 @@ suites separate: `BINANCE_TESTNET_API_KEY`/`BINANCE_TESTNET_API_SECRET` are
 distinct from the production `BINANCE_API_KEY`/`BINANCE_API_SECRET`, and the
 testnet tests assert the base URL contains `testnet` before sending anything.
 
+### 6b. Every Binance call is logged, but the signature never is
+
+`internal/binance/client.go`'s `do` logs every request before it is sent and its
+outcome after, including each retry attempt and the backoff between them. That is
+the only place retries are visible: a caller in `internal/wallet` or
+`internal/trade` sees one method call where `do` may have made three round trips.
+
+What the transport logs: method, path, attempt number, HTTP status, latency,
+Binance error code, error kind. What it must never log: the encoded parameters,
+the request URL's query string, the request body, or the response body. For a
+signed GET the query string carries `signature=`, which is authentication
+material derived from the API secret. `logSafeError` exists for this reason — a
+network failure's error text is net/http's and embeds that URL, so it is replaced
+outright rather than logged. `TestDoNeverLogsTheSignatureOrTheRequestParameters`
+and `TestDoDoesNotLeakASignedGETQueryStringOnFailure` assert it.
+
+Business fields are the domain layer's job: it knows what they mean and holds the
+identifiers (`client_order_id`) that correlate a call to a row. Every domain call
+site logs before the call and after both outcomes.
+
 ### 7. Every new feature ships with tests
 
 Follow the existing layering: fake-based tests for the domain, `httptest`-based
@@ -192,12 +212,11 @@ make db-apply           # apply db/schema.sql
 | Enrichment failures are swallowed | Enrichment is additive. During a Binance outage, our own records are exactly what a reconciliation caller needs. |
 | `limit` defaults to 100 while Binance allows 1000 | A caller that forgets to paginate should not pull a thousand records. |
 | `network` is required although Binance treats it as optional | Letting Binance pick a default chain can send funds down the wrong network. |
-| A withdrawal's coin/network/amount/address never appear in the application log | They are audited in `withdrawals.request_payload` in the database instead, so the log never becomes a second copy of a money-moving request. See `loggingMiddleware` in `internal/httpapi/middleware.go`. |
 | An order's `status` is `null` while `submit_state` is `pending` | The outcome is unknown and the response says so rather than inventing a status. `status`, `status_raw`, and `status_source` are null together. |
 | `orders.order_status` is never updated after placement | It is a snapshot taken at submission, labelled as such by `status_source`. A market order is terminal at submission; live status comes from a query. |
 | `db/schema.sql` allows `order_type = 'LIMIT'` but the API returns 400 for it | The column, the domain type, and the validation branch all exist so limit orders need no schema change. The domain is the gate; the schema is a wide safety net. This file has no migrations, so a `CHECK` on `order_type` would make every new type a manual step. |
 | `GET /v1/orders` never calls Binance while `GET /v1/orders/{id}` always does | N records would mean N Binance calls. The single-record read is the reconciliation path, so it is worth one call. |
 | There is no exchange-view order resource, unlike withdrawals | `GET /api/v3/order` requires `symbol`, so Binance cannot answer "what did this service place today". Orders placed outside this service are not visible — a stated limitation. |
-| An order's symbol, side, and quantity DO appear in the application log | Unlike a withdrawal address, they are not a secret, and they are what makes a trading incident diagnosable. `internal/trade` emits them as structured fields; `loggingMiddleware` still logs no request bodies, so the withdrawal path is unchanged. |
+| A withdrawal's coin/network/amount/address, and an order's symbol/side/quantity, DO appear in the application log | Deliberate: an incident on either path is diagnosed from the log first, and withholding the parameters made the log useless for exactly the incident it exists to serve. The domain layers emit them as structured fields. The database copies (`withdrawals.request_payload`, `orders.request_payload`) remain the audit record of what was sent; the log is the operational trace of when. `loggingMiddleware` still logs no request bodies -- the fields are logged deliberately by name, not by dumping whatever a caller posted. |
 | `TRADE_SYMBOL_ALLOWLIST` has no default and the service will not start without it | A market order fills immediately and cannot be recalled. A missing allowlist must not silently mean "any pair". |
 | `internal/binance/client.go` returns a bare (non-`*APIError`) error when Binance answers 2xx with an undecodable body | `recordSubmitFailure` treats "not an `APIError`" as an unknown outcome and leaves the row `pending` (rule 3) — correct, because the order may well have been placed. If this were ever wrapped in an `APIError` instead, `Classify`'s `default` case would make it `ErrKindRejected` and a possibly-placed order would be wrongly marked `failed`. Do not "fix" `client.go` to always return an `*APIError`. |

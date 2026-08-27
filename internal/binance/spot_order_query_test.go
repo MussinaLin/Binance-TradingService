@@ -93,7 +93,7 @@ func TestQueryOrderRetriesOnServerError(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	c := New(srv.URL, "key", "secret", WithMaxRetries(3), WithBackoff(0))
+	c := New(srv.URL, "key", "secret", WithMaxRetries(3), WithBackoff(0), WithLogger(discardLogger()))
 
 	rec, err := c.QueryOrder(context.Background(), QueryOrderRequest{
 		Symbol: "BTCUSDT", OrigClientOrderID: "6gCrw2kRUAF9CvJDGP16IP",

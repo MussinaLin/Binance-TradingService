@@ -50,6 +50,10 @@ func (s *Service) GetOrder(ctx context.Context, clientOrderID string) (Order, er
 // overlayLiveStatus replaces the stored snapshot with Binance's current view.
 // Any failure leaves the order exactly as our records have it.
 func (s *Service) overlayLiveStatus(ctx context.Context, order *Order) {
+	s.logger.Info("querying binance for live order status",
+		slog.String("client_order_id", order.ClientOrderID),
+		slog.String("symbol", order.Symbol))
+
 	live, err := s.client.QueryOrder(ctx, binance.QueryOrderRequest{
 		Symbol:            order.Symbol,
 		OrigClientOrderID: order.ClientOrderID,
@@ -115,6 +119,14 @@ func (s *Service) overlayLiveStatus(ctx context.Context, order *Order) {
 	// "fixed" by splitting the trio's assignment across the two functions.
 	source := StatusSourceLive
 	order.StatusSource = &source
+
+	s.logger.Info("applied live order status",
+		slog.String("client_order_id", order.ClientOrderID),
+		slog.String("symbol", order.Symbol),
+		slog.Int64("binance_order_id", live.OrderID),
+		slog.String("order_status", live.Status),
+		slog.String("executed_qty", live.ExecutedQty),
+		slog.String("cumulative_quote_qty", live.CummulativeQuoteQty))
 }
 
 // warnEnrichmentSwallowed logs the point at which overlayLiveStatus gives up and

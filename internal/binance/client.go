@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"math/rand/v2"
 	"net/http"
 	"net/url"
@@ -33,6 +34,7 @@ type Client struct {
 	backoff    time.Duration
 	now        func() time.Time
 	timeOffset int64 // serverTime - localTime, in milliseconds
+	logger     *slog.Logger
 }
 
 // Option customises a Client.
@@ -56,6 +58,10 @@ func WithBackoff(d time.Duration) Option { return func(c *Client) { c.backoff = 
 // in tests.
 func WithClock(f func() time.Time) Option { return func(c *Client) { c.now = f } }
 
+// WithLogger sets the logger used to trace every Binance request and its
+// outcome. See the logging note on do for what is deliberately never logged.
+func WithLogger(l *slog.Logger) Option { return func(c *Client) { c.logger = l } }
+
 // New builds a Client. baseURL is the API root, for example
 // https://api.binance.com.
 func New(baseURL, apiKey, apiSecret string, opts ...Option) *Client {
@@ -68,6 +74,7 @@ func New(baseURL, apiKey, apiSecret string, opts ...Option) *Client {
 		maxRetries: 3,
 		backoff:    200 * time.Millisecond,
 		now:        time.Now,
+		logger:     slog.Default(),
 	}
 	for _, opt := range opts {
 		opt(c)
@@ -105,6 +112,24 @@ type request struct {
 	noRetry bool
 }
 
+// do executes a request, retrying when the policy allows, and logs every
+// attempt and its outcome.
+//
+// This is the one place that can trace a Binance call honestly, because retries
+// live here: a caller in internal/wallet or internal/trade sees a single method
+// call where do may have made three HTTP round trips. So the attempt number,
+// the HTTP status, and the latency are only observable from here.
+//
+// What is deliberately NOT logged, on any path: the encoded parameters, the
+// request URL's query string, the request body, and the response body. For a
+// signed GET the query string carries `signature=`, which is authentication
+// material derived from the API secret; logging it would put credentials in the
+// log stream, which is a different and worse thing than logging business data.
+// The same reasoning is why attempt puts POST parameters in the body rather than
+// the URL, and why httpapi's upstreamMessage scrubs a transport error's text
+// before it reaches a caller. Business fields -- a withdrawal's coin, amount and
+// address, an order's symbol and quantity -- are logged by the domain layer,
+// which knows what they mean and has the identifiers to correlate them.
 func (c *Client) do(ctx context.Context, r request, out any) error {
 	attempts := c.maxRetries
 	if r.noRetry || attempts < 1 {
@@ -113,16 +138,66 @@ func (c *Client) do(ctx context.Context, r request, out any) error {
 
 	var lastErr error
 	for attempt := 1; attempt <= attempts; attempt++ {
+		c.logger.Info("binance request",
+			slog.String("method", r.method),
+			slog.String("path", r.path),
+			slog.Int("attempt", attempt),
+			slog.Int("max_attempts", attempts),
+			slog.Bool("signed", r.signed),
+			slog.Bool("no_retry", r.noRetry))
+
+		// Deliberately time.Now, not c.now: c.now is the signing clock, which
+		// tests freeze for deterministic signatures. Latency is a real-world
+		// measurement and is not part of the signed payload, so borrowing the
+		// frozen clock here would report every call as 0s.
+		started := time.Now()
 		err := c.attempt(ctx, r, out)
+		elapsed := time.Since(started)
+
 		if err == nil {
+			c.logger.Info("binance response",
+				slog.String("method", r.method),
+				slog.String("path", r.path),
+				slog.Int("attempt", attempt),
+				slog.Duration("elapsed", elapsed),
+				slog.Bool("ok", true))
 			return nil
 		}
 		lastErr = err
 
+		// The failure is logged with whatever structure it has. An APIError
+		// carries Binance's own status, code, and kind; anything else -- a
+		// decode failure on a 2xx body, for instance -- has only its text.
+		outcome := []any{
+			slog.String("method", r.method),
+			slog.String("path", r.path),
+			slog.Int("attempt", attempt),
+			slog.Int("max_attempts", attempts),
+			slog.Duration("elapsed", elapsed),
+			slog.Bool("ok", false),
+			slog.String("error", logSafeError(err)),
+		}
+		var apiErr *APIError
+		if errors.As(err, &apiErr) {
+			outcome = append(outcome,
+				slog.Int("http_status", apiErr.HTTPStatus),
+				slog.Int("binance_code", apiErr.Code),
+				slog.String("kind", apiErr.Kind.String()),
+				slog.Bool("transient", isTransient(err)))
+		}
+		c.logger.Warn("binance call failed", outcome...)
+
 		if r.noRetry || attempt == attempts || !isTransient(err) {
 			return lastErr
 		}
-		if waitErr := sleepCtx(ctx, c.backoffFor(attempt)); waitErr != nil {
+		backoff := c.backoffFor(attempt)
+		c.logger.Info("binance retry scheduled",
+			slog.String("method", r.method),
+			slog.String("path", r.path),
+			slog.Int("next_attempt", attempt+1),
+			slog.Int("max_attempts", attempts),
+			slog.Duration("backoff", backoff))
+		if waitErr := sleepCtx(ctx, backoff); waitErr != nil {
 			return lastErr
 		}
 	}
@@ -236,6 +311,24 @@ func isTransient(err error) bool {
 	default:
 		return false
 	}
+}
+
+// logSafeError renders an error for the log. A network failure's text comes
+// from net/http and wraps the request URL, which for a signed GET carries the
+// full query string -- `signature=` included. That is authentication material
+// and must not reach the log, so the text is replaced outright and the
+// structured http_status/binance_code/kind fields carry the diagnosis instead.
+// httpapi's upstreamMessage scrubs the same text for the same reason before it
+// reaches a caller; this is the log-side counterpart.
+//
+// Every other error's text is safe: Binance's own short JSON `msg`, or our own
+// decode error, which names the path and the JSON fault but never the body.
+func logSafeError(err error) string {
+	var apiErr *APIError
+	if errors.As(err, &apiErr) && apiErr.Kind == ErrKindNetwork {
+		return "the request did not complete (transport error; text withheld because it embeds the signed URL)"
+	}
+	return err.Error()
 }
 
 func (c *Client) backoffFor(attempt int) time.Duration {
